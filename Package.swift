@@ -1,0 +1,37 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "SwiftTrellis",
+    platforms: [
+        .macOS("26.0"),
+        .iOS("26.0"),
+    ],
+    products: [
+        .library(name: "SwiftTrellis", targets: ["P2PNode"]),
+        .library(name: "P2PCore", targets: ["P2PCore"]),
+        .library(name: "P2PCrypto", targets: ["P2PCrypto"]),
+        .library(name: "P2PTransport", targets: ["P2PTransport"]),
+        .library(name: "P2PTraversal", targets: ["P2PTraversal"]),
+        .library(name: "P2PDiscovery", targets: ["P2PDiscovery"]),
+        .library(name: "P2PNode", targets: ["P2PNode"]),
+        .executable(name: "p2p-relay", targets: ["P2PRelay"]),
+        .executable(name: "p2p-demo", targets: ["P2PDemo"]),
+        .executable(name: "TrellisApp", targets: ["TrellisApp"]),
+    ],
+    targets: [
+        .target(name: "P2PCore"),
+        .target(name: "P2PCrypto", dependencies: ["P2PCore"]),
+        .target(name: "P2PTransport", dependencies: ["P2PCore", "P2PCrypto"]),
+        .target(name: "P2PTraversal", dependencies: ["P2PCore", "P2PCrypto", "P2PTransport"]),
+        .target(name: "P2PDiscovery", dependencies: ["P2PCore"]),
+        .target(name: "P2PNode", dependencies: ["P2PCore", "P2PCrypto", "P2PTransport", "P2PTraversal", "P2PDiscovery"]),
+        .executableTarget(name: "P2PRelay", dependencies: ["P2PCore", "P2PTransport", "P2PTraversal"]),
+        .executableTarget(name: "P2PDemo", dependencies: ["P2PNode"]),
+        .executableTarget(name: "TrellisApp", dependencies: ["P2PNode"]),
+        .testTarget(name: "P2PCryptoTests", dependencies: ["P2PCrypto"]),
+        .testTarget(name: "P2PTransportTests", dependencies: ["P2PTransport", "P2PCrypto"]),
+        .testTarget(name: "P2PTraversalTests", dependencies: ["P2PTraversal", "P2PCrypto"]),
+        .testTarget(name: "P2PNodeTests", dependencies: ["P2PNode"]),
+    ]
+)

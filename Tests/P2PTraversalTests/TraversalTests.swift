@@ -1,0 +1,130 @@
+import Foundation
+import P2PCore
+import P2PCrypto
+import P2PTraversal
+import Testing
+
+@Test func natPMPAndPCPCodecsRoundTrip() throws {
+    let request = NATMappingCodec.natPMPRequest(internalPort: 9000, externalPort: 9000, lifetime: 120)
+    #expect(request.count == 12)
+    #expect(request[request.startIndex] == 0)
+    #expect(request[request.startIndex + 1] == 1)
+
+    var response = ByteWriter()
+    response.u8(0)
+    response.u8(129)
+    response.u16(0)
+    response.u32(10)
+    response.u16(9000)
+    response.u16(41000)
+    response.u32(120)
+    let parsed = try NATMappingCodec.parseNATPMPResponse(response.data)
+    #expect(parsed.internalPort == 9000)
+    #expect(parsed.externalPort == 41000)
+    #expect(parsed.lifetime == 120)
+
+    let pcp = NATMappingCodec.pcpMapRequest(
+        clientIPv4: 0x0A000002,
+        internalPort: 9000,
+        suggestedExternal: 9000,
+        lifetime: 60,
+        nonce: Data(repeating: 7, count: 12)
+    )
+    #expect(pcp[pcp.startIndex] == 2)
+    #expect(pcp[pcp.startIndex + 1] == 1)
+    let pcpResponse = try NATMappingCodec.parsePCPMapResponse(NATMappingCodec.pcpMapResponse(externalPort: 42000, lifetime: 60))
+    #expect(pcpResponse.externalPort == 42000)
+    #expect(pcpResponse.lifetime == 60)
+}
+
+@Test func upnpDiscoveryParsersFindTheControlURL() {
+    let search = String(decoding: UPnPMapping.searchRequest(), as: UTF8.self)
+    #expect(search.contains("M-SEARCH"))
+    let location = """
+    HTTP/1.1 200 OK\r
+    LOCATION: http://10.0.0.1:5000/rootDesc.xml\r
+    ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r
+    \r
+    """
+    #expect(UPnPMapping.location(in: location) == "http://10.0.0.1:5000/rootDesc.xml")
+    let xml = "<service><controlURL>/ctl/IPConn</controlURL></service>"
+    #expect(UPnPMapping.controlURL(in: xml, base: "http://10.0.0.1:5000/rootDesc.xml") == "http://10.0.0.1:5000/ctl/IPConn")
+    let body = String(decoding: UPnPMapping.addPortMappingBody(externalPort: 40000, internalClient: "10.0.0.2", internalPort: 9000, lifetime: 3600), as: UTF8.self)
+    #expect(body.contains("<NewExternalPort>40000</NewExternalPort>"))
+    #expect(body.contains("<NewProtocol>UDP</NewProtocol>"))
+}
+
+@Test func reflectorReportsTheObservedAddress() {
+    let transaction = Data(repeating: 0xAB, count: 12)
+    let request = Reflector.request(transaction: transaction)
+    let observed = SocketAddress(host: "203.0.113.9", port: 41000)
+    let response = Reflector.response(transaction: request.dropFirst(4), observed: observed)
+    #expect(Reflector.parseResponse(response!, transaction: transaction) == observed)
+}
+
+@Test func fullConePunchSucceedsAndSymmetricPunchFails() async {
+    let alice = PeerID.derived(mldsaPublicKey: Data(repeating: 1, count: 32), p256PublicKey: nil, encapsulationPublicKey: Data(repeating: 2, count: 32))
+    let bob = PeerID.derived(mldsaPublicKey: Data(repeating: 3, count: 32), p256PublicKey: nil, encapsulationPublicKey: Data(repeating: 4, count: 32))
+    let token = Data(repeating: 9, count: 16)
+    #expect(await punch(.fullCone, token: token, alice: alice, bob: bob))
+    #expect(await punch(.symmetric, token: token, alice: alice, bob: bob) == false)
+    #expect(await punch(.dropInbound, token: token, alice: alice, bob: bob) == false)
+}
+
+@Test func natPMPOnTheSimulatedGatewayOpensAConeMapping() async throws {
+    let internet = SimulatedInternet()
+    let socket = await internet.open(.fullCone, internalPort: 9000)
+    let gateway = SocketAddress(host: "10.0.1.1", port: 5351)
+    let mapping = try await PortMappingClient.natPMP(
+        socket: socket,
+        gateway: gateway,
+        internalPort: 9000,
+        externalHost: "203.0.113.1"
+    )
+    #expect(mapping.method == .natPMP)
+    #expect(mapping.internalPort == 9000)
+    #expect(mapping.externalAddress.port != 0)
+    let published = await internet.externalAddress(for: socket)
+    #expect(published == mapping.externalAddress)
+}
+
+@Test func relayKeepsPayloadsOpaqueAndDirectPathUpgrades() async throws {
+    let report = try await ConnectivityLab.run()
+    #expect(report.relayDelivered)
+    #expect(report.relaySawPlaintext == false)
+    #expect(report.fullConePunched)
+    #expect(report.symmetricPunched == false)
+    #expect(report.directUpgraded)
+}
+
+private func punch(_ behavior: NATBehavior, token: Data, alice: PeerID, bob: PeerID) async -> Bool {
+    let internet = SimulatedInternet()
+    let left = await internet.open(behavior)
+    let right = await internet.open(behavior)
+    guard let observedLeft = try? await reflect(left), let observedRight = try? await reflect(right) else {
+        return false
+    }
+    async let punchedLeft = HolePuncher(token: token, attempts: 8).punch(
+        socket: left,
+        localPeer: alice,
+        candidates: [Candidate(path: .serverReflexive, address: observedRight)]
+    )
+    async let punchedRight = HolePuncher(token: token, attempts: 8).punch(
+        socket: right,
+        localPeer: bob,
+        candidates: [Candidate(path: .serverReflexive, address: observedLeft)]
+    )
+    let leftHit = await punchedLeft
+    let rightHit = await punchedRight
+    return leftHit != nil && rightHit != nil
+}
+
+private func reflect(_ socket: VirtualEndpoint) async throws -> SocketAddress {
+    let transaction = SystemRandom.bytes(12)
+    try await socket.send(Reflector.request(transaction: transaction), to: SimulatedInternet.reflector)
+    let reply = try await socket.receive()
+    guard let observed = Reflector.parseResponse(reply.payload, transaction: transaction) else {
+        throw P2PError.traversalFailed("reflector response was not understood")
+    }
+    return observed
+}
