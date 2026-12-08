@@ -37,6 +37,8 @@ public actor PeerSession {
     private var link: any MultiplexedLink
     private var lastActivity = ContinuousClock.now
     private var generation = 0
+    private var bandwidthQuota = Int.max
+    private var bytesSent = 0
 
     init(peer: PeerID, path: PathKind, app: SealedChannel, link: any MultiplexedLink) {
         self.peer = peer
@@ -47,8 +49,19 @@ public actor PeerSession {
 
     public func send<Message: Codable & Sendable>(_ message: Message, protocolID: String) async throws {
         let body = try JSONEncoder().encode(message)
-        try await app.send(ProtocolFrame.encode(protocolID: protocolID, body: body))
+        let frame = ProtocolFrame.encode(protocolID: protocolID, body: body)
+        if bandwidthQuota != Int.max {
+            guard frame.count <= bandwidthQuota, bytesSent <= bandwidthQuota - frame.count else {
+                throw P2PError.resourceLimit("bandwidth quota")
+            }
+            bytesSent += frame.count
+        }
+        try await app.send(frame)
         lastActivity = .now
+    }
+
+    func setBandwidthQuota(_ quota: Int) {
+        bandwidthQuota = max(quota, 0)
     }
 
     public func close() async {
@@ -95,10 +108,16 @@ public actor P2PNode {
     public let events: AsyncStream<NodeEvent>
     private let eventsContinuation: AsyncStream<NodeEvent>.Continuation
     private let connector: any NodeConnector
-    private let trust: any TrustPolicy
+    private let trust: any IdentityTrustPolicy
     private let limits: ResourceLimits
     private let policy: HandshakePolicy
+    private let peering: PeeringPolicy
     private var sessions: [PeerID: PeerSession] = [:]
+    private var assessments: [PeerID: TrustAssessment] = [:]
+    private var addresses: [PeerID: SocketAddress] = [:]
+    private var admissionOrder: [PeerID: Int] = [:]
+    private var admissionCounter = 0
+    private var assignments: [PeerID: RoleAssignment] = [:]
     private var handlers: [String: @Sendable (PeerID, Data) async -> Void] = [:]
     private var directory: [PeerID: [Candidate]] = [:]
     private var suspended = false
@@ -110,15 +129,17 @@ public actor P2PNode {
     public init(
         identity: any NodeIdentity,
         connector: any NodeConnector,
-        trust: any TrustPolicy = AllowAuthenticatedPeers(),
+        trust: any IdentityTrustPolicy = AllowAuthenticatedPeers(),
         limits: ResourceLimits = .default,
-        policy: HandshakePolicy = HandshakePolicy()
+        policy: HandshakePolicy = HandshakePolicy(),
+        peering: PeeringPolicy = .default
     ) {
         self.identity = identity
         self.connector = connector
         self.trust = trust
         self.limits = limits
         self.policy = policy
+        self.peering = peering
         let pair = AsyncStream.makeStream(of: NodeEvent.self, bufferingPolicy: .bufferingNewest(64))
         self.events = pair.stream
         self.eventsContinuation = pair.continuation
@@ -159,16 +180,16 @@ public actor P2PNode {
         for candidate in candidates where candidate.path != .relay {
             do {
                 let link = try await connector.connect(peer: peer, candidate: candidate)
-                let session = try await establish(link, role: .initiator, expected: peer)
-                return await adopt(session)
+                let (session, assessment) = try await establish(link, role: .initiator, expected: peer)
+                return await adopt(session, assessment: assessment, address: candidate.address)
             } catch {
                 lastError = error
             }
         }
         if candidates.contains(where: { $0.path == .relay }) {
             let link = try await connector.openRelay(to: peer)
-            let session = try await establish(link, role: .initiator, expected: peer)
-            let adopted = await adopt(session)
+            let (session, assessment) = try await establish(link, role: .initiator, expected: peer)
+            let adopted = await adopt(session, assessment: assessment, address: nil)
             await watchUpgrade(adopted)
             return adopted
         }
@@ -185,6 +206,55 @@ public actor P2PNode {
 
     public func ingest(_ discovered: DiscoveredPeer) {
         remember(discovered.peer, candidates: discovered.candidates)
+    }
+
+    /// Peer exchange is a high-leverage role. Peers without it cannot fill the directory.
+    public func ingestPeerExchange(_ exchange: PeerExchange, from peer: PeerID) -> Int {
+        guard assignments[peer]?.roles.contains(.peerExchange) == true else { return 0 }
+        for advertisement in exchange.peers {
+            remember(advertisement.peer, candidates: advertisement.candidates)
+        }
+        return exchange.peers.count
+    }
+
+    public func rememberedCandidates(for peer: PeerID) -> [Candidate] {
+        directory[peer] ?? []
+    }
+
+    public func roles(of peer: PeerID) -> PeerRoles {
+        assignments[peer]?.roles ?? []
+    }
+
+    public func relayPriority(of peer: PeerID) -> Int {
+        assignments[peer]?.relayPriority ?? 0
+    }
+
+    public func bandwidthQuota(of peer: PeerID) -> Int {
+        assignments[peer]?.bandwidthQuota ?? 0
+    }
+
+    public func trustTier(of peer: PeerID) -> TrustTier? {
+        assessments[peer]?.tier
+    }
+
+    public func routingPeers() -> [PeerID] {
+        assignments.compactMap { peer, assignment in
+            assignment.roles.contains(.routingSlot) ? peer : nil
+        }.sorted { $0.hex < $1.hex }
+    }
+
+    public func noteRemoteAddress(_ address: SocketAddress, for peer: PeerID) async {
+        addresses[peer] = address
+        reassign()
+        await applyQuotas()
+    }
+
+    /// Re-reads the trust policy after new epoch proofs or a cache refresh.
+    public func refreshTrust(_ identity: PeerPublicIdentity) async {
+        guard sessions[identity.peerID] != nil else { return }
+        assessments[identity.peerID] = await trust.assessment(for: identity)
+        reassign()
+        await applyQuotas()
     }
 
     public func register<Message: Codable & Sendable>(
@@ -230,8 +300,8 @@ public actor P2PNode {
             return
         }
         do {
-            let session = try await establish(link, role: .responder, expected: nil)
-            _ = await adopt(session)
+            let (session, assessment) = try await establish(link, role: .responder, expected: nil)
+            _ = await adopt(session, assessment: assessment, address: nil)
             if await session.path == .relay {
                 await watchUpgrade(session)
             }
@@ -240,7 +310,7 @@ public actor P2PNode {
         }
     }
 
-    private func establish(_ link: any MultiplexedLink, role: DirectionRole, expected: PeerID?) async throws -> PeerSession {
+    private func establish(_ link: any MultiplexedLink, role: DirectionRole, expected: PeerID?) async throws -> (PeerSession, TrustAssessment) {
         try HybridTransportPolicy.validate(await link.negotiation())
         let binding = try await link.channelBinding()
         let handshakeChannel: any MessageChannel
@@ -268,16 +338,47 @@ public actor P2PNode {
             sendKey: role.sendKey(result.keys),
             receiveKey: role.receiveKey(result.keys)
         )
-        return PeerSession(peer: result.peer.peerID, path: await link.path().kind, app: sealed, link: link)
+        let session = PeerSession(peer: result.peer.peerID, path: await link.path().kind, app: sealed, link: link)
+        let assessment = await trust.assessment(for: result.peer)
+        return (session, assessment)
     }
 
-    private func adopt(_ session: PeerSession) async -> PeerSession {
+    private func adopt(_ session: PeerSession, assessment: TrustAssessment, address: SocketAddress?) async -> PeerSession {
         let peer = await session.peer
         sessions[peer] = session
+        assessments[peer] = assessment
+        if let address {
+            addresses[peer] = address
+        }
+        if admissionOrder[peer] == nil {
+            admissionCounter += 1
+            admissionOrder[peer] = admissionCounter
+        }
+        reassign()
+        await applyQuotas()
         eventsContinuation.yield(.connected(peer, await session.path))
         startReader(session)
         await watchIdle(session)
         return session
+    }
+
+    private func reassign() {
+        let admitted = assessments.map { peer, assessment in
+            AdmittedPeer(
+                peer: peer,
+                assessment: assessment,
+                address: addresses[peer],
+                admission: admissionOrder[peer] ?? 0
+            )
+        }
+        assignments = peering.assign(admitted)
+    }
+
+    private func applyQuotas() async {
+        for (peer, session) in sessions {
+            let quota = assignments[peer]?.bandwidthQuota ?? peering.basicBandwidthQuota
+            await session.setBandwidthQuota(quota)
+        }
     }
 
     private func startReader(_ session: PeerSession) {
@@ -332,7 +433,7 @@ public actor P2PNode {
         let candidates = (directory[peer] ?? []).sorted { $0.priority > $1.priority }
         for candidate in candidates where candidate.path != .relay {
             guard let link = try? await connector.connect(peer: peer, candidate: candidate) else { continue }
-            guard let upgraded = try? await establish(link, role: .initiator, expected: peer) else {
+            guard let (upgraded, _) = try? await establish(link, role: .initiator, expected: peer) else {
                 await link.close()
                 continue
             }
@@ -342,10 +443,15 @@ public actor P2PNode {
         }
     }
 
-    private func drop(_ peer: PeerID, reason: String) {
+    private func drop(_ peer: PeerID, reason: String) async {
         sessions[peer] = nil
+        assessments[peer] = nil
+        addresses[peer] = nil
+        admissionOrder[peer] = nil
         idleTasks[peer]?.cancel()
         upgradeTasks[peer]?.cancel()
+        reassign()
+        await applyQuotas()
         eventsContinuation.yield(.disconnected(peer, reason))
     }
 }
