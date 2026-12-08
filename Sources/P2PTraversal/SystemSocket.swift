@@ -82,7 +82,7 @@ public actor SystemDatagramSocket: DatagramSocket {
             runner = Task {
                 do {
                     try await self.listener.run { connection in
-                        await self.collect(connection)
+                        await self.collect(connection, fallback: nil)
                     }
                 } catch {
                     await self.close()
@@ -91,8 +91,8 @@ public actor SystemDatagramSocket: DatagramSocket {
         }
     }
 
-    private func collect(_ connection: NetworkConnection<UDP>) async {
-        let source = Self.address(connection.remoteEndpoint) ?? SocketAddress(host: "0.0.0.0", port: 0)
+    private func collect(_ connection: NetworkConnection<UDP>, fallback: SocketAddress?) async {
+        let source = Self.address(connection.remoteEndpoint) ?? fallback ?? SocketAddress(host: "0.0.0.0", port: 0)
         while !closed {
             do {
                 let message = try await connection.receive()
@@ -116,6 +116,7 @@ public actor SystemDatagramSocket: DatagramSocket {
             .peerToPeerIncluded(true)
         let connection = NetworkConnection(to: endpoint, using: parameters)
         outbound[destination] = connection
+        Task { await self.collect(connection, fallback: destination) }
         return connection
     }
 

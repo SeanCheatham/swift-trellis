@@ -142,12 +142,16 @@ struct DemoMain {
         switch event {
         case .listening(let port):
             return "listening \(port)"
+        case .discovered(let peer):
+            return "discovered \(peer.hex)"
         case .connected(let peer, let path):
             return "connected \(peer.hex) \(path.rawValue)"
         case .pathChanged(let peer, let path):
             return "path \(peer.hex) \(path.rawValue)"
         case .disconnected(let peer, let reason):
             return "disconnected \(peer.hex) \(reason)"
+        case .messageDropped(let peer, let protocolID):
+            return "dropped \(peer.hex) \(protocolID)"
         case .lifecycle(let signal):
             return "lifecycle \(signal)"
         }
@@ -162,6 +166,8 @@ struct DemoMain {
       p2p-demo dial --peer <64-hex> [--address <host:port>] [--relay-host <host> --relay-port <port>] [--message <text>]
       p2p-demo simulate
       p2p-demo --help
+
+    listen advertises the node on the local network. dial finds that advertisement, so --address is only needed when Bonjour cannot see the peer. A relay is used when no direct path answers. The relay's UDP reflector defaults to the same host on port 3478.
 
     Options:
       --software       Use CryptoKit instead of the Secure Enclave

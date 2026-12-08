@@ -23,6 +23,30 @@ From the other device, using the printed PeerID:
 swift run p2p-demo dial --peer <64-hex> --relay-host <relay-host> --relay-port 4433 --message hello --identity-file .trellis-identity
 ```
 
-The nodes try a direct QUIC path first (LAN, peer-to-peer Wi-Fi, a mapped or reflexive UDP port). If that fails they use the relay, keep the payload encrypted end to end, and keep trying to move back to a direct path. `p2p-demo simulate` runs that story in-process: a full-cone NAT upgrades, a symmetric NAT stays on the relay, and the relay does not see the plaintext.
+The nodes try a direct QUIC path first (Bonjour on the local network, peer-to-peer Wi-Fi, a mapped or reflexive UDP port). If that fails they use the relay, keep the payload encrypted end to end, exchange addresses, and keep trying to move back to a direct path. The relay's reflector listens on UDP 3478. `p2p-demo simulate` runs that story in-process: a full-cone NAT upgrades, a symmetric NAT stays on the relay, and the relay does not see the plaintext.
+
+## In an app
+
+```swift
+let identity = try await NodeIdentityFactory.loadOrCreate(keychain: SystemKeychain())
+let connector = SystemConnector(
+    local: identity.publicIdentity.peerID,
+    relay: SocketAddress(host: "203.0.113.10", port: 4433),
+    port: 9443
+)
+let node = P2PNode(identity: identity, connector: connector)
+await node.register(protocolID: "app.chat", as: Chat.self) { peer, chat in
+    guard let session = await node.session(for: peer) else { return }
+    try? await session.send(Chat(text: "ack"), protocolID: "app.chat")
+}
+try await node.listen()
+for await event in await node.events {
+    if case .discovered(let peer) = event {
+        _ = try? await node.dial(peer)
+    }
+}
+```
+
+`session(for:)`, `connectedPeers()`, and `peerIdentity(_:)` are the handles a UI needs after a connection arrives. `listen` advertises the node, so a second device can dial the discovered PeerID with no manual address. Pass `wifiAwareService` when the app has a Wi-Fi Aware service configured. CloudKit trust stays optional: `CloudKitIdentityPolicy` plus `LocalEpochChain` cover account binding and epoch proofs, and `P2PCloudKit` is a separate product.
 
 `swift run TrellisApp` opens a small macOS window with the same listen and dial actions.

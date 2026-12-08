@@ -194,31 +194,60 @@ public actor QUICLink: MultiplexedLink {
     private var reader: Task<Void, Never>?
     private var datagramReader: Task<Void, Never>?
 
-    init(connection: NetworkConnection<QUIC>, negotiation: TransportNegotiation, binding: Data) {
+    init(connection: NetworkConnection<QUIC>, negotiation: TransportNegotiation, binding: Data, path: PathKind = .lan) {
         self.connection = connection
         self.negotiationValue = negotiation
         self.binding = binding
-        self.pathValue = PathObservation(kind: .lan)
+        self.pathValue = PathObservation(kind: path)
         if #available(macOS 27.0, iOS 27.0, *) {
-            connection.onPathUpdate { [weak self] _, path in
-                // Path updates are delivered on the connection; the actor records them.
-                let viable = path.status == .satisfied
-                let name = path.availableInterfaces.first?.name
-                Task { await self?.notePath(PathObservation(kind: .lan, interfaceName: name, isViable: viable)) }
+            connection.onPathUpdate { [weak self] _, update in
+                let viable = update.status == .satisfied
+                let name = update.availableInterfaces.first?.name
+                let kind: PathKind = name?.lowercased().contains("awdl") == true ? .peerToPeerWiFi : path
+                Task { await self?.notePath(PathObservation(kind: kind, interfaceName: name, isViable: viable)) }
             }
         }
     }
 
-    public static func connect(to address: SocketAddress, identity: sec_identity_t, limits: ResourceLimits) async throws -> QUICLink {
+    public static func connect(
+        to address: SocketAddress,
+        identity: sec_identity_t,
+        limits: ResourceLimits,
+        path: PathKind = .lan
+    ) async throws -> QUICLink {
         guard let port = NWEndpoint.Port(rawValue: address.port) else {
             throw P2PError.malformedMessage("port \(address.port)")
         }
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(address.host), port: port)
+        return try await connect(to: endpoint, identity: identity, limits: limits, path: path)
+    }
+
+    public static func connect(
+        to endpoint: NWEndpoint,
+        identity: sec_identity_t,
+        limits: ResourceLimits,
+        path: PathKind
+    ) async throws -> QUICLink {
         let connection = NetworkConnection(to: endpoint, using: QUICSecurity.parameters(identity: identity, limits: limits, port: nil))
+        return try await establish(connection, path: path)
+    }
+
+    public static func connect(
+        to provider: any Connectable,
+        identity: sec_identity_t,
+        limits: ResourceLimits,
+        path: PathKind
+    ) async throws -> QUICLink {
+        let connection = NetworkConnection(to: provider, using: QUICSecurity.parameters(identity: identity, limits: limits, port: nil))
+        return try await establish(connection, path: path)
+    }
+
+    static func establish(_ connection: NetworkConnection<QUIC>, path: PathKind) async throws -> QUICLink {
         try await waitUntilReady(connection, start: true)
         let negotiation = try QUICSecurity.validate(connection)
         let binding = try QUICSecurity.channelBinding(connection)
-        let link = QUICLink(connection: connection, negotiation: negotiation, binding: binding)
+        let link = QUICLink(connection: connection, negotiation: negotiation, binding: binding, path: path)
+        await link.start()
         return link
     }
 
@@ -346,8 +375,16 @@ public actor QUICListener: ListeningLink {
         self.boundPort = port
     }
 
-    public static func listen(port: UInt16, identity: sec_identity_t, limits: ResourceLimits) async throws -> QUICListener {
+    public static func listen(
+        port: UInt16,
+        identity: sec_identity_t,
+        limits: ResourceLimits,
+        advertise: NWListener.Service? = nil
+    ) async throws -> QUICListener {
         let listener = try NetworkListener(using: QUICSecurity.parameters(identity: identity, limits: limits, port: port == 0 ? nil : port))
+        if let advertise {
+            listener.service = advertise
+        }
         let accepted = QUICListener(listener: listener, limits: limits, port: port)
         try await accepted.arm()
         return accepted
@@ -407,11 +444,7 @@ public actor QUICListener: ListeningLink {
 
     private func acceptConnection(_ connection: NetworkConnection<QUIC>) async {
         do {
-            try await waitUntilReady(connection, start: true)
-            let negotiation = try QUICSecurity.validate(connection)
-            let binding = try QUICSecurity.channelBinding(connection)
-            let link = QUICLink(connection: connection, negotiation: negotiation, binding: binding)
-            await link.start()
+            let link = try await QUICLink.establish(connection, path: .lan)
             if waiters.isEmpty {
                 pending.append(link)
             } else {

@@ -67,6 +67,38 @@ struct Note: Codable, Sendable, Equatable {
     #expect(String(describing: error).contains("connection limit"))
 }
 
+@Test func exchangedCandidatesAndSessionLookupAreVisibleToTheApp() async throws {
+    let fabric = InProcessFabric()
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let bob = try SoftwareNodeIdentity(hybridP256: false)
+    let address = SocketAddress(host: "10.1.1.1", port: 9443)
+    let bobConnector = AdvertisingConnector(
+        inner: InProcessConnector(fabric: fabric, local: bob.publicIdentity.peerID),
+        advertised: [Candidate(path: .lan, address: address)]
+    )
+    let nodeA = P2PNode(identity: alice, connector: InProcessConnector(fabric: fabric, local: alice.publicIdentity.peerID))
+    let nodeB = P2PNode(identity: bob, connector: bobConnector)
+    try await nodeA.listen()
+    _ = try await nodeB.dial(alice.publicIdentity.peerID)
+    let bobID = bob.publicIdentity.peerID
+    var remembered: [Candidate] = []
+    for _ in 0..<100 {
+        remembered = await nodeA.rememberedCandidates(for: bobID)
+        if remembered.contains(where: { $0.address == address }) { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(remembered.contains(where: { $0.address == address }))
+    var session: PeerSession?
+    for _ in 0..<100 {
+        session = await nodeA.session(for: bobID)
+        if session != nil { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(await session?.peer == bobID)
+    #expect(await nodeA.connectedPeers() == [bobID])
+    #expect(await nodeA.peerIdentity(bobID)?.peerID == bobID)
+}
+
 @Test func sleepSuspendsUpgradeAttempts() async throws {
     let identity = try SoftwareNodeIdentity(hybridP256: false)
     let node = P2PNode(identity: identity, connector: InProcessConnector(fabric: InProcessFabric(), local: identity.publicIdentity.peerID))
@@ -75,6 +107,20 @@ struct Note: Codable, Sendable, Equatable {
     #expect(await node.isSuspended)
     await node.handle(.didWake)
     #expect(await node.isSuspended == false)
+}
+
+private struct AdvertisingConnector: NodeConnector {
+    var inner: InProcessConnector
+    var advertised: [Candidate]
+
+    func localCandidates() async -> [Candidate] { advertised }
+    func candidates(for peer: PeerID) async -> [Candidate] { await inner.candidates(for: peer) }
+    func connect(peer: PeerID, candidate: Candidate) async throws -> any MultiplexedLink {
+        try await inner.connect(peer: peer, candidate: candidate)
+    }
+    func listen() async throws -> any ListeningLink { try await inner.listen() }
+    func openRelay(to peer: PeerID) async throws -> any MultiplexedLink { try await inner.openRelay(to: peer) }
+    func relayIncoming() async -> AsyncStream<any MultiplexedLink> { await inner.relayIncoming() }
 }
 
 private struct ClassicalConnector: NodeConnector {

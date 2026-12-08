@@ -26,8 +26,17 @@ struct ContentView: View {
             TextField("Message", text: $model.message)
             HStack {
                 Button("Start") { Task { await model.start() } }
+                    .disabled(model.node != nil)
                 Button("Dial") { Task { await model.dial() } }
                     .disabled(model.remote.isEmpty)
+            }
+            if !model.discovered.isEmpty {
+                Text("Nearby")
+                    .font(.headline)
+                ForEach(model.discovered, id: \.self) { peer in
+                    Button(peer) { model.remote = peer }
+                        .font(.system(.caption, design: .monospaced))
+                }
             }
             Text(model.status)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -52,13 +61,15 @@ final class DemoModel {
     var message = "hello"
     var status = "Idle"
     var log = ""
-    private var node: P2PNode?
+    var discovered: [String] = []
+    private(set) var node: P2PNode?
     private var connector: SystemConnector?
 
     func start() async {
+        guard node == nil else { return }
         do {
             let identity = try await NodeIdentityFactory.loadOrCreate(
-                keychain: MemoryKeychain(),
+                keychain: SystemKeychain(),
                 preferSecureEnclave: true,
                 hybridP256: false
             )
@@ -78,7 +89,14 @@ final class DemoModel {
             Task {
                 for await event in await node.events {
                     let line = Self.describe(event)
-                    await MainActor.run { self.log += line + "\n" }
+                    await MainActor.run {
+                        if case .discovered(let peer) = event {
+                            let hex = peer.hex
+                            if !self.discovered.contains(hex) { self.discovered.append(hex) }
+                            if self.remote.isEmpty { self.remote = hex }
+                        }
+                        self.log += line + "\n"
+                    }
                 }
             }
         } catch {
@@ -114,12 +132,16 @@ final class DemoModel {
         switch event {
         case .listening(let port):
             return "listening \(port)"
+        case .discovered(let peer):
+            return "discovered \(peer.hex)"
         case .connected(let peer, let path):
             return "connected \(peer.hex) \(path.rawValue)"
         case .pathChanged(let peer, let path):
             return "path \(peer.hex) \(path.rawValue)"
         case .disconnected(let peer, let reason):
             return "disconnected \(peer.hex) \(reason)"
+        case .messageDropped(let peer, let protocolID):
+            return "dropped \(peer.hex) \(protocolID)"
         case .lifecycle(let signal):
             return "lifecycle \(signal)"
         }

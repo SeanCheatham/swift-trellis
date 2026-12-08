@@ -283,6 +283,24 @@ import Testing
     }
 }
 
+@Test func localEpochChainSignsEachEpochOnce() async throws {
+    let identity = try SoftwareNodeIdentity(hybridP256: false)
+    let chain = LocalEpochChain()
+    let criteria = TrustTierCriteria(epochLength: .seconds(10))
+    let firstDate = Date(timeIntervalSince1970: 1_700_000_000)
+    let proof = try await chain.proof(identity: identity, at: firstDate, criteria: criteria)
+    let again = try await chain.proof(identity: identity, at: firstDate, criteria: criteria)
+    #expect(again == nil)
+    let later = try await chain.proof(
+        identity: identity,
+        at: firstDate.addingTimeInterval(10),
+        criteria: criteria
+    )
+    let signed = try #require(proof)
+    #expect(later?.epochIndex == signed.epochIndex + 1)
+    #expect(EpochChain.signatureValid(signed, identity: identity.publicIdentity))
+}
+
 private func makePolicy(
     store: MemoryPeerIdentityStore,
     slots: Int,

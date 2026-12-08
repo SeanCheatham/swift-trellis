@@ -1,13 +1,32 @@
 import Foundation
 import P2PCore
+import P2PDiscovery
 import P2PTransport
 
 public protocol NodeConnector: Sendable {
     func candidates(for peer: PeerID) async -> [Candidate]
+    /// Addresses this node can publish so a peer can try a direct path.
+    func localCandidates() async -> [Candidate]
     func connect(peer: PeerID, candidate: Candidate) async throws -> any MultiplexedLink
     func listen() async throws -> any ListeningLink
     func openRelay(to peer: PeerID) async throws -> any MultiplexedLink
+    /// Links accepted from the relay. The node handshakes as the responder.
     func relayIncoming() async -> AsyncStream<any MultiplexedLink>
+    /// Links this connector already opened. The node handshakes as the initiator.
+    func initiatedConnections() async -> AsyncStream<any MultiplexedLink>
+    func discoveries() async -> AsyncStream<DiscoveredPeer>
+}
+
+extension NodeConnector {
+    public func localCandidates() async -> [Candidate] { [] }
+
+    public func initiatedConnections() async -> AsyncStream<any MultiplexedLink> {
+        AsyncStream { $0.finish() }
+    }
+
+    public func discoveries() async -> AsyncStream<DiscoveredPeer> {
+        AsyncStream { $0.finish() }
+    }
 }
 
 public actor InProcessFabric {

@@ -183,7 +183,8 @@ public actor RelayClient {
     private var incomingWaiters: [CheckedContinuation<IncomingCircuit, Error>] = []
     private var incomingBuffer: [IncomingCircuit] = []
     private var circuits: [Data: CircuitChannel] = [:]
-    private var failures: [CheckedContinuation<Data, Error>] = []
+    private var dialing = false
+    private var dialQueue: [CheckedContinuation<Void, Error>] = []
 
     public init(channel: any MessageChannel, local: PeerID) {
         self.channel = channel
@@ -204,6 +205,11 @@ public actor RelayClient {
 
     public func dial(_ peer: PeerID) async throws -> CircuitChannel {
         try await register()
+        while dialing {
+            try await withCheckedThrowingContinuation { dialQueue.append($0) }
+        }
+        dialing = true
+        defer { releaseDial() }
         try await channel.send(RelayFrame.dial(peer).encode())
         let circuit = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             if !acceptBuffer.isEmpty {
@@ -246,7 +252,14 @@ public actor RelayClient {
     private func read() async {
         while true {
             let bytes: Data
-            do { bytes = try await channel.receive() } catch { return }
+            do { bytes = try await channel.receive() } catch {
+                failWaiters(P2PError.relayUnavailable("relay connection closed"))
+                for circuit in circuits.values {
+                    await circuit.deliverClose()
+                }
+                circuits.removeAll()
+                return
+            }
             guard let frame = try? RelayFrame.decode(bytes) else { continue }
             switch frame {
             case .registered:
@@ -267,12 +280,9 @@ public actor RelayClient {
                 } else {
                     acceptWaiters.removeFirst().resume(returning: circuit)
                 }
-            case .reject(let circuit):
-                _ = circuit
-                let waiters = acceptWaiters
-                acceptWaiters.removeAll()
-                for waiter in waiters {
-                    waiter.resume(throwing: P2PError.relayUnavailable("call rejected"))
+            case .reject:
+                if !acceptWaiters.isEmpty {
+                    acceptWaiters.removeFirst().resume(throwing: P2PError.relayUnavailable("call rejected"))
                 }
             case .data(let circuit, let payload):
                 await circuits[circuit]?.deliver(payload)
@@ -280,16 +290,33 @@ public actor RelayClient {
                 await circuits[circuit]?.deliverClose()
                 circuits[circuit] = nil
             case .error(let reason):
-                let waiters = acceptWaiters
-                acceptWaiters.removeAll()
-                for waiter in waiters {
-                    waiter.resume(throwing: P2PError.relayUnavailable(reason))
-                }
-                _ = failures
+                failWaiters(P2PError.relayUnavailable(reason))
             case .pong, .ping, .register, .dial:
                 break
             }
         }
+    }
+
+    private func releaseDial() {
+        dialing = false
+        guard !dialQueue.isEmpty else { return }
+        dialQueue.removeFirst().resume()
+    }
+
+    private func failWaiters(_ error: Error) {
+        dialing = false
+        let queued = dialQueue
+        dialQueue.removeAll()
+        for waiter in queued { waiter.resume(throwing: error) }
+        let accepting = acceptWaiters
+        acceptWaiters.removeAll()
+        for waiter in accepting { waiter.resume(throwing: error) }
+        let registering = registeredWaiters
+        registeredWaiters.removeAll()
+        for waiter in registering { waiter.resume(throwing: error) }
+        let incoming = incomingWaiters
+        incomingWaiters.removeAll()
+        for waiter in incoming { waiter.resume(throwing: error) }
     }
 }
 

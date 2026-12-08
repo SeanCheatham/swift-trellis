@@ -60,6 +60,7 @@ public struct PeeringPolicy: Sendable, Equatable {
     public var maxSlotsPerIPPrefix: Int
     public var ipv4PrefixBits: Int
     public var ipv6PrefixBits: Int
+    /// Bytes this role may send each second. `Int.max` is uncapped.
     public var basicBandwidthQuota: Int
     public var routingBandwidthQuota: Int
     public var elevatedBandwidthQuota: Int

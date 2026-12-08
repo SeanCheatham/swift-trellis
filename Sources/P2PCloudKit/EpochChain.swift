@@ -9,7 +9,7 @@ import P2PCrypto
 /// CryptoKit runs that hash on Apple Silicon's SHA unit, and verification is one
 /// ML-DSA check per epoch rather than a wide proof. A verifier accepts a new step
 /// only during its epoch, so a dormant key cannot upload a precomputed history.
-public struct EpochProof: Sendable, Equatable {
+public struct EpochProof: Sendable, Equatable, Codable {
     public var epochIndex: UInt64
     public var previousDigest: Data
     public var signature: Data
@@ -94,5 +94,20 @@ public enum EpochChain {
             epoch -= 1
         }
         return streak
+    }
+}
+
+/// Signs this device's epoch proofs in order. A second call in the same epoch returns nil.
+public actor LocalEpochChain {
+    private var tip: EpochProof?
+
+    public init() {}
+
+    public func proof(identity: any NodeIdentity, at date: Date, criteria: TrustTierCriteria) throws -> EpochProof? {
+        let index = criteria.epochIndex(at: date)
+        if let tip, tip.epochIndex >= index { return nil }
+        let next = try EpochChain.proof(identity: identity, epochIndex: index, previous: tip)
+        tip = next
+        return next
     }
 }
