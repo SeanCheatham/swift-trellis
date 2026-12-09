@@ -148,6 +148,9 @@ public struct SocketAddress: Hashable, Sendable, Codable, CustomStringConvertibl
 
     public var description: String { "\(host):\(port)" }
 
+    /// Where an address can be dialed from.
+    public var reach: HostReach { HostReach.of(host) }
+
     public static func parse(_ text: String) throws -> SocketAddress {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("["), let end = trimmed.firstIndex(of: "]") {
@@ -165,6 +168,53 @@ public struct SocketAddress: Hashable, Sendable, Codable, CustomStringConvertibl
         let host = String(trimmed[..<colon])
         guard !host.isEmpty else { throw P2PError.malformedMessage("missing host") }
         return SocketAddress(host: host, port: port)
+    }
+}
+
+public enum HostReach: Sendable, Equatable {
+    case local
+    case publicInternet
+    case unusable
+
+    public static func of(_ host: String) -> HostReach {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "::1" { return .unusable }
+        if trimmed.contains(":") { return ipv6(trimmed) }
+        guard let bytes = ipv4(trimmed) else { return .unusable }
+        if bytes[0] == 10 { return .local }
+        if bytes[0] == 127 { return .unusable }
+        if bytes[0] == 0 { return .unusable }
+        if bytes[0] == 169 && bytes[1] == 254 { return .unusable }
+        if bytes[0] == 172 && (16...31).contains(bytes[1]) { return .local }
+        if bytes[0] == 192 && bytes[1] == 168 { return .local }
+        if bytes[0] == 100 && (64...127).contains(bytes[1]) { return .unusable }
+        if bytes[0] >= 224 { return .unusable }
+        return .publicInternet
+    }
+
+    private static func ipv6(_ host: String) -> HostReach {
+        if host.hasPrefix("fe80") || host.hasPrefix("ff") { return .unusable }
+        if host.hasPrefix("fc") || host.hasPrefix("fd") { return .local }
+        if host.contains(".") { return .unusable }
+        return .publicInternet
+    }
+
+    private static func ipv4(_ host: String) -> [UInt8]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        let bytes = parts.compactMap { UInt8($0) }
+        guard bytes.count == 4, parts.allSatisfy({ $0.count < 4 }) else { return nil }
+        return bytes
+    }
+}
+
+/// A server-reflexive address is published only when every observation agrees.
+public enum ReflexiveAgreement {
+    public static func address(_ observations: [SocketAddress]) -> SocketAddress? {
+        guard observations.count >= 2, let first = observations.first else { return nil }
+        guard observations.allSatisfy({ $0 == first }) else { return nil }
+        guard first.reach == .publicInternet else { return nil }
+        return first
     }
 }
 
@@ -196,6 +246,8 @@ public struct ResourceLimits: Sendable, Equatable {
     public var idleTimeout: Duration
     public var handshakeTimeout: Duration
     public var upgradeInterval: Duration
+    /// Budget for every direct candidate together, raced against the relay.
+    public var directAttempt: Duration
 
     public init(
         maxConnections: Int = 32,
@@ -204,7 +256,8 @@ public struct ResourceLimits: Sendable, Equatable {
         maxDatagramBytes: Int = 1_200,
         idleTimeout: Duration = .seconds(60),
         handshakeTimeout: Duration = .seconds(10),
-        upgradeInterval: Duration = .seconds(15)
+        upgradeInterval: Duration = .seconds(15),
+        directAttempt: Duration = .milliseconds(1500)
     ) {
         self.maxConnections = maxConnections
         self.maxStreamsPerConnection = maxStreamsPerConnection
@@ -213,6 +266,7 @@ public struct ResourceLimits: Sendable, Equatable {
         self.idleTimeout = idleTimeout
         self.handshakeTimeout = handshakeTimeout
         self.upgradeInterval = upgradeInterval
+        self.directAttempt = directAttempt
     }
 
     public static let `default` = ResourceLimits()

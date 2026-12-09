@@ -109,6 +109,27 @@ struct Note: Codable, Sendable, Equatable {
     #expect(await node.isSuspended == false)
 }
 
+@Test func bonjourServiceTypeRejectsANameThatIsNotAService() {
+    #expect(BonjourServiceType.isValid("_trellis._udp"))
+    #expect(BonjourServiceType.isValid("_my-app._tcp"))
+    #expect(throws: P2PError.self) { try BonjourServiceType(parsing: "trellis") }
+    #expect(throws: P2PError.self) { try BonjourServiceType(parsing: "_this-name-is-too-long._udp") }
+}
+
+@Test func reflexiveAddressRequiresTwoMatchingPublicObservations() {
+    let agreed = SocketAddress(host: "203.0.113.10", port: 40000)
+    #expect(ReflexiveAgreement.address([agreed, agreed]) == agreed)
+    #expect(ReflexiveAgreement.address([agreed]) == nil)
+    #expect(ReflexiveAgreement.address([agreed, SocketAddress(host: "203.0.113.10", port: 40001)]) == nil)
+    #expect(ReflexiveAgreement.address([
+        SocketAddress(host: "10.0.0.2", port: 9),
+        SocketAddress(host: "10.0.0.2", port: 9),
+    ]) == nil)
+    #expect(HostReach.of("100.64.0.1") == .unusable)
+    #expect(HostReach.of("192.168.1.9") == .local)
+    #expect(HostReach.of("2001:db8::1") == .publicInternet)
+}
+
 private struct AdvertisingConnector: NodeConnector {
     var inner: InProcessConnector
     var advertised: [Candidate]

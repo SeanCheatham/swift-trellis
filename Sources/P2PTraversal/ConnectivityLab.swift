@@ -53,10 +53,18 @@ public enum ConnectivityLab {
         let relayToAlice = MessagePipe(capacity: 1_048_576)
         let bobToRelay = MessagePipe(capacity: 1_048_576)
         let relayToBob = MessagePipe(capacity: 1_048_576)
-        await relay.attach(DuplexPipe(send: relayToAlice, receive: aliceToRelay))
-        await relay.attach(DuplexPipe(send: relayToBob, receive: bobToRelay))
-        let clientA = RelayClient(channel: DuplexPipe(send: aliceToRelay, receive: relayToAlice), local: alice.publicIdentity.peerID)
-        let clientB = RelayClient(channel: DuplexPipe(send: bobToRelay, receive: relayToBob), local: bob.publicIdentity.peerID)
+        let aliceBinding = Data(repeating: 1, count: 32)
+        let bobBinding = Data(repeating: 2, count: 32)
+        await relay.attach(DuplexPipe(send: relayToAlice, receive: aliceToRelay), binding: aliceBinding)
+        await relay.attach(DuplexPipe(send: relayToBob, receive: bobToRelay), binding: bobBinding)
+        let clientA = RelayClient(
+            channel: DuplexPipe(send: aliceToRelay, receive: relayToAlice),
+            registration: try RelayRegistration.sign(identity: alice, binding: aliceBinding)
+        )
+        let clientB = RelayClient(
+            channel: DuplexPipe(send: bobToRelay, receive: relayToBob),
+            registration: try RelayRegistration.sign(identity: bob, binding: bobBinding)
+        )
         try await clientA.register()
         try await clientB.register()
         async let dialed = clientA.dial(bob.publicIdentity.peerID)

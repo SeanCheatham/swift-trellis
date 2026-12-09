@@ -15,6 +15,8 @@ public protocol NodeConnector: Sendable {
     /// Links this connector already opened. The node handshakes as the initiator.
     func initiatedConnections() async -> AsyncStream<any MultiplexedLink>
     func discoveries() async -> AsyncStream<DiscoveredPeer>
+    /// Datagrams from the listening port that open a remote NAT mapping.
+    func sendPunchProbes(to addresses: [SocketAddress]) async
 }
 
 extension NodeConnector {
@@ -27,6 +29,8 @@ extension NodeConnector {
     public func discoveries() async -> AsyncStream<DiscoveredPeer> {
         AsyncStream { $0.finish() }
     }
+
+    public func sendPunchProbes(to addresses: [SocketAddress]) async {}
 }
 
 public actor InProcessFabric {

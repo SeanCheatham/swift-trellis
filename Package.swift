@@ -25,13 +25,25 @@ let package = Package(
         .target(name: "P2PCrypto", dependencies: ["P2PCore"]),
         .target(name: "P2PTransport", dependencies: ["P2PCore", "P2PCrypto"]),
         .target(name: "P2PTraversal", dependencies: ["P2PCore", "P2PCrypto", "P2PTransport"]),
-        .target(name: "P2PDiscovery", dependencies: ["P2PCore"]),
+        .target(name: "P2PDiscovery", dependencies: ["P2PCore", "P2PCrypto"]),
         .target(name: "P2PNode", dependencies: ["P2PCore", "P2PCrypto", "P2PTransport", "P2PTraversal", "P2PDiscovery"]),
         // Optional. P2PCore, P2PCrypto, P2PNode, and the relay do not depend on it.
         .target(name: "P2PCloudKit", dependencies: ["P2PCore", "P2PCrypto"]),
         .executableTarget(name: "P2PRelay", dependencies: ["P2PCore", "P2PTransport", "P2PTraversal"]),
         .executableTarget(name: "P2PDemo", dependencies: ["P2PNode"]),
-        .executableTarget(name: "TrellisApp", dependencies: ["P2PNode"]),
+        .executableTarget(
+            name: "TrellisApp",
+            dependencies: ["P2PNode"],
+            exclude: ["Info.plist"],
+            linkerSettings: [
+                .unsafeFlags([
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", "Sources/TrellisApp/Info.plist",
+                ]),
+            ]
+        ),
         .testTarget(name: "P2PCryptoTests", dependencies: ["P2PCrypto"]),
         .testTarget(name: "P2PTransportTests", dependencies: ["P2PTransport", "P2PCrypto"]),
         .testTarget(name: "P2PTraversalTests", dependencies: ["P2PTraversal", "P2PCrypto"]),

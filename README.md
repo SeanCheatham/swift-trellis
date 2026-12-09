@@ -23,16 +23,17 @@ From the other device, using the printed PeerID:
 swift run p2p-demo dial --peer <64-hex> --relay-host <relay-host> --relay-port 4433 --message hello --identity-file .trellis-identity
 ```
 
-The nodes try a direct QUIC path first (Bonjour on the local network, peer-to-peer Wi-Fi, a mapped or reflexive UDP port). If that fails they use the relay, keep the payload encrypted end to end, exchange addresses, and keep trying to move back to a direct path. The relay's reflector listens on UDP 3478. `p2p-demo simulate` runs that story in-process: a full-cone NAT upgrades, a symmetric NAT stays on the relay, and the relay does not see the plaintext.
+The nodes race a direct QUIC path (Bonjour on the local network, peer-to-peer Wi-Fi, a mapped or reflexive UDP port) with the relay. The relay stays end to end encrypted, exchanges a signed address record, and the session keeps trying to move to a direct path. A reflexive address is advertised only when repeated observations agree. The relay's reflector listens on UDP 3478. `p2p-demo simulate` runs that story in-process: a full-cone NAT upgrades, a symmetric NAT stays on the relay, and the relay does not see the plaintext. Pass `--service-type` when an app advertises a Bonjour type other than `_trellis._udp`, and list that same string in `NSBonjourServices`.
 
 ## In an app
 
 ```swift
 let identity = try await NodeIdentityFactory.loadOrCreate(keychain: SystemKeychain())
 let connector = SystemConnector(
-    local: identity.publicIdentity.peerID,
+    identity: identity,
     relay: SocketAddress(host: "203.0.113.10", port: 4433),
-    port: 9443
+    port: 9443,
+    serviceType: .trellis
 )
 let node = P2PNode(identity: identity, connector: connector)
 await node.register(protocolID: "app.chat", as: Chat.self) { peer, chat in
@@ -47,6 +48,6 @@ for await event in await node.events {
 }
 ```
 
-`session(for:)`, `connectedPeers()`, and `peerIdentity(_:)` are the handles a UI needs after a connection arrives. `listen` advertises the node, so a second device can dial the discovered PeerID with no manual address. Pass `wifiAwareService` when the app has a Wi-Fi Aware service configured. CloudKit trust stays optional: `CloudKitIdentityPolicy` plus `LocalEpochChain` cover account binding and epoch proofs, and `P2PCloudKit` is a separate product.
+`session(for:)`, `connectedPeers()`, and `peerIdentity(_:)` are the handles a UI needs after a connection arrives. `listen` advertises the node, so a second device can dial the discovered PeerID with no manual address. The app's `Info.plist` needs `NSLocalNetworkUsageDescription` and an `NSBonjourServices` entry for the service type passed to `SystemConnector`. Pass `wifiAwareService` when the app has a Wi-Fi Aware service configured. CloudKit trust stays optional: `CloudKitIdentityPolicy` plus `LocalEpochChain` cover account binding and epoch proofs, and `P2PCloudKit` is a separate product.
 
 `swift run TrellisApp` opens a small macOS window with the same listen and dial actions.

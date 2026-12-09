@@ -171,6 +171,18 @@ public struct UPnPMapping {
         """.utf8)
     }
 
+    public static func externalIPBody() -> Data {
+        Data("""
+        <?xml version="1.0"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+        <s:Body>
+        <u:GetExternalIPAddress xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1">
+        </u:GetExternalIPAddress>
+        </s:Body>
+        </s:Envelope>
+        """.utf8)
+    }
+
     public static func externalIP(in soap: String) -> String? {
         guard let start = soap.range(of: "<NewExternalIPAddress>") else { return nil }
         let rest = soap[start.upperBound...]

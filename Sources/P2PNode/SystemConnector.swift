@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Network
 import P2PCore
+import P2PCrypto
 import P2PDiscovery
 import P2PTransport
 import P2PTraversal
@@ -9,11 +10,13 @@ import P2PTraversal
 import SystemConfiguration
 #endif
 
-/// QUIC connector used by apps. Direct candidates are tried before the relay.
+/// QUIC connector used by apps. A direct path and the relay are raced.
 /// The relay circuit stays end to end encrypted.
 public actor SystemConnector: NodeConnector {
     private let limits: ResourceLimits
+    private let identity: any NodeIdentity
     private let local: PeerID
+    private let serviceType: BonjourServiceType
     private var relayAddress: SocketAddress?
     private var reflect: SocketAddress?
     private var port: UInt16
@@ -25,35 +28,42 @@ public actor SystemConnector: NodeConnector {
     private let relayStream: AsyncStream<any MultiplexedLink>
     private let initiatedContinuation: AsyncStream<any MultiplexedLink>.Continuation
     private let initiatedStream: AsyncStream<any MultiplexedLink>
-    private let discovery = BonjourDiscovery()
+    private let discovery: BonjourDiscovery
     private var listenerPort: UInt16 = 0
     private var probedPort: UInt16?
     private var lanHosts: [String] = []
-    private var reflexive: SocketAddress?
-    private var reflexivePath: PathKind = .serverReflexive
+    private var mapped: PortMapping?
+    private var reflectorObservations: [SocketAddress] = []
+    private var relayObserved: SocketAddress?
+    private var renewal: Task<Void, Never>?
 
     public init(
-        local: PeerID,
+        identity: any NodeIdentity,
         limits: ResourceLimits = .default,
         relay: SocketAddress? = nil,
         reflect: SocketAddress? = nil,
         port: UInt16 = 0,
+        serviceType: BonjourServiceType = .trellis,
         wifiAwareService: String? = nil
     ) {
-        self.local = local
+        self.identity = identity
+        self.local = identity.publicIdentity.peerID
+        self.serviceType = serviceType
         self.limits = limits
         self.relayAddress = relay
         self.reflect = reflect
         self.port = port
+        self.discovery = BonjourDiscovery(serviceType: serviceType)
         let incoming = AsyncStream.makeStream(of: (any MultiplexedLink).self, bufferingPolicy: .bufferingNewest(16))
         relayStream = incoming.stream
         relayContinuation = incoming.continuation
         let opened = AsyncStream.makeStream(of: (any MultiplexedLink).self, bufferingPolicy: .bufferingNewest(16))
         initiatedStream = opened.stream
         initiatedContinuation = opened.continuation
+        let peer = self.local
         Task {
-            await discovery.ignore(local)
-            await discovery.start()
+            await self.discovery.ignore(peer)
+            await self.discovery.start()
         }
         WiFiAwareBridge.start(
             serviceName: wifiAwareService,
@@ -85,10 +95,24 @@ public actor SystemConnector: NodeConnector {
         guard listenerPort != 0 else { return [] }
         var list: [Candidate] = []
         for host in lanHosts {
-            list.append(Candidate(path: .lan, address: SocketAddress(host: host, port: listenerPort)))
+            let address = SocketAddress(host: host, port: listenerPort)
+            switch address.reach {
+            case .local:
+                list.append(Candidate(path: .lan, address: address))
+            case .publicInternet:
+                list.append(Candidate(path: .serverReflexive, address: address))
+            case .unusable:
+                break
+            }
         }
-        if let reflexive {
-            list.append(Candidate(path: reflexivePath, address: reflexive))
+        if let mapped, mapped.externalAddress.reach == .publicInternet {
+            list.append(Candidate(path: .portMapped, address: mapped.externalAddress))
+        }
+        var observations = reflectorObservations
+        if let relayObserved { observations.append(relayObserved) }
+        if let agreed = ReflexiveAgreement.address(observations),
+           list.contains(where: { $0.address == agreed }) == false {
+            list.append(Candidate(path: .serverReflexive, address: agreed))
         }
         return list
     }
@@ -131,7 +155,7 @@ public actor SystemConnector: NodeConnector {
             port: port,
             identity: identity,
             limits: limits,
-            advertise: BonjourAdvertisement.service(peer: local)
+            advertise: BonjourAdvertisement.service(peer: local, type: serviceType)
         )
         listenerPort = await listener.port
         probedPort = nil
@@ -156,14 +180,31 @@ public actor SystemConnector: NodeConnector {
 
     public func discoveries() async -> AsyncStream<DiscoveredPeer> { await discovery.updates }
 
+    public func sendPunchProbes(to addresses: [SocketAddress]) async {
+        let targets = addresses.filter { $0.reach == .publicInternet }
+        guard listenerPort != 0, !targets.isEmpty else { return }
+        guard let socket = try? await SystemDatagramSocket.bind(port: listenerPort) else { return }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            let payload = SystemRandom.bytes(64)
+            for address in targets {
+                try? await socket.send(payload, to: address)
+            }
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        await socket.close()
+    }
+
     private func connect(_ address: SocketAddress, path: PathKind) async throws -> QUICLink {
-        let identity = try EphemeralTLSIdentity.make()
-        return try await QUICLink.connect(to: address, identity: identity, limits: limits, path: path)
+        let tls = try EphemeralTLSIdentity.make()
+        let localPort = listenerPort == 0 ? nil : listenerPort
+        return try await QUICLink.connect(to: address, identity: tls, limits: limits, path: path, localPort: localPort)
     }
 
     private func connect(_ endpoint: NWEndpoint, path: PathKind) async throws -> QUICLink {
-        let identity = try EphemeralTLSIdentity.make()
-        return try await QUICLink.connect(to: endpoint, identity: identity, limits: limits, path: path)
+        let tls = try EphemeralTLSIdentity.make()
+        let localPort = listenerPort == 0 ? nil : listenerPort
+        return try await QUICLink.connect(to: endpoint, identity: tls, limits: limits, path: path, localPort: localPort)
     }
 
     private func ensureRelay() async throws -> RelayClient {
@@ -171,11 +212,21 @@ public actor SystemConnector: NodeConnector {
         guard let relayAddress else { throw P2PError.relayUnavailable("no relay configured") }
         relayGeneration += 1
         let generation = relayGeneration
-        let identity = try EphemeralTLSIdentity.make()
-        let link = try await QUICLink.connect(to: relayAddress, identity: identity, limits: limits, path: .relay)
+        let tls = try EphemeralTLSIdentity.make()
+        let localPort = listenerPort == 0 ? nil : listenerPort
+        let link = try await QUICLink.connect(
+            to: relayAddress,
+            identity: tls,
+            limits: limits,
+            path: .relay,
+            localPort: localPort
+        )
+        let binding = try await link.channelBinding()
         let stream = try await link.openStream(.bidirectional)
-        let client = RelayClient(channel: stream, local: local)
-        try await client.register()
+        let registration = try RelayRegistration.sign(identity: identity, binding: binding)
+        let client = RelayClient(channel: stream, registration: registration)
+        relayObserved = try await client.register()
+        probedPort = nil
         relayClient = client
         relayReader = Task {
             while !Task.isCancelled {
@@ -213,36 +264,86 @@ public actor SystemConnector: NodeConnector {
 
     private func probe() async {
         lanHosts = LocalAddresses.current()
-        guard listenerPort != 0, let target = reflectTarget() else { return }
-        guard let socket = try? await SystemDatagramSocket.bind(port: 0) else { return }
-        let transaction = SystemRandom.bytes(12)
-        try? await socket.send(Reflector.request(transaction: transaction), to: target)
-        let reply = try? await receive(socket, timeout: .seconds(1))
-        await socket.close()
-        let observed = reply.flatMap { Reflector.parseResponse($0.payload, transaction: transaction) }
-        if let observed, let mapped = await mapPort(externalHost: observed.host) {
-            reflexive = mapped
-            reflexivePath = .portMapped
-        } else if let observed {
-            reflexive = SocketAddress(host: observed.host, port: listenerPort)
-            reflexivePath = .serverReflexive
+        reflectorObservations = []
+        mapped = nil
+        guard listenerPort != 0 else { return }
+        if let target = reflectTarget(), let socket = try? await SystemDatagramSocket.bind(port: listenerPort) {
+            if let first = await observe(socket, target: target) { reflectorObservations.append(first) }
+            if let second = await observe(socket, target: target) { reflectorObservations.append(second) }
+            await socket.close()
+        }
+        let hinted = reflectorObservations.first?.host ?? relayObserved?.host
+        if let mapping = await mapPort(externalHost: hinted) {
+            mapped = mapping
+            scheduleRenewal(mapping.lifetime)
         }
     }
 
-    private func mapPort(externalHost: String) async -> SocketAddress? {
-        guard listenerPort != 0, let router = RouterAddress.gateway() else { return nil }
-        guard let socket = try? await SystemDatagramSocket.bind(port: 0) else { return nil }
+    private func observe(_ socket: SystemDatagramSocket, target: SocketAddress) async -> SocketAddress? {
+        let transaction = SystemRandom.bytes(12)
+        try? await socket.send(Reflector.request(transaction: transaction), to: target)
+        let reply = try? await receive(socket, timeout: .seconds(1))
+        return reply.flatMap { Reflector.parseResponse($0.payload, transaction: transaction) }
+    }
+
+    private func scheduleRenewal(_ lifetime: UInt32) {
+        renewal?.cancel()
+        let delay = Duration.seconds(max(Int64(lifetime) / 2, 30))
+        renewal = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self.expireProbe()
+        }
+    }
+
+    private func mapPort(externalHost: String?) async -> PortMapping? {
+        guard listenerPort != 0 else { return nil }
+        let hinted = externalHost.flatMap { HostReach.of($0) == .publicInternet ? $0 : nil }
+        guard let hinted else { return await upnp() }
+        guard let router = RouterAddress.gateway() else { return await upnp() }
+        guard let socket = try? await SystemDatagramSocket.bind(port: 0) else { return await upnp() }
         let gateway = SocketAddress(host: router, port: 5351)
-        let mapping = try? await withTimeout(.seconds(1)) {
+        let client = ipv4(LocalAddresses.current().first { HostReach.of($0) == .local } ?? "")
+        if let client, let mapping = try? await withTimeout(.seconds(1), {
+            try await PortMappingClient.pcp(
+                socket: socket,
+                gateway: gateway,
+                clientIPv4: client,
+                internalPort: self.listenerPort,
+                externalHost: hinted
+            )
+        }) {
+            await socket.close()
+            return mapping
+        }
+        if let mapping = try? await withTimeout(.seconds(1), {
             try await PortMappingClient.natPMP(
                 socket: socket,
                 gateway: gateway,
                 internalPort: self.listenerPort,
-                externalHost: externalHost
+                externalHost: hinted
             )
+        }) {
+            await socket.close()
+            return mapping
         }
         await socket.close()
-        return mapping?.externalAddress
+        return await upnp()
+    }
+
+    private func upnp() async -> PortMapping? {
+        guard let client = LocalAddresses.current().first(where: { HostReach.of($0) == .local }) else { return nil }
+        return try? await withTimeout(.seconds(2)) {
+            try await PortMappingClient.upnp(internalClient: client, internalPort: self.listenerPort)
+        }
+    }
+
+    private func expireProbe() {
+        probedPort = nil
+    }
+
+    private func ipv4(_ host: String) -> UInt32? {
+        Reflector.ipv4(host)
     }
 
     private func receive(_ socket: SystemDatagramSocket, timeout: Duration) async throws -> Datagram {

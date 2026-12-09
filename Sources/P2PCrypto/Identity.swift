@@ -46,7 +46,7 @@ public struct HandshakePolicy: Sendable, Equatable {
     }
 }
 
-public struct PeerPublicIdentity: Sendable, Equatable {
+public struct PeerPublicIdentity: Sendable, Equatable, Codable {
     public var suite: CipherSuite
     public var peerID: PeerID
     public var mldsaPublicKey: Data

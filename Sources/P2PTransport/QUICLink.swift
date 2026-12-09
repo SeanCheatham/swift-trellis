@@ -133,6 +133,7 @@ enum QUICSecurity {
         }
         .peerToPeerIncluded(true)
         .multipathServiceType(.handover)
+        .localEndpointReuseAllowed(true)
         if let port, let endpointPort = NWEndpoint.Port(rawValue: port) {
             builder = builder.localPort(endpointPort)
         }
@@ -213,22 +214,27 @@ public actor QUICLink: MultiplexedLink {
         to address: SocketAddress,
         identity: sec_identity_t,
         limits: ResourceLimits,
-        path: PathKind = .lan
+        path: PathKind = .lan,
+        localPort: UInt16? = nil
     ) async throws -> QUICLink {
         guard let port = NWEndpoint.Port(rawValue: address.port) else {
             throw P2PError.malformedMessage("port \(address.port)")
         }
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(address.host), port: port)
-        return try await connect(to: endpoint, identity: identity, limits: limits, path: path)
+        return try await connect(to: endpoint, identity: identity, limits: limits, path: path, localPort: localPort)
     }
 
     public static func connect(
         to endpoint: NWEndpoint,
         identity: sec_identity_t,
         limits: ResourceLimits,
-        path: PathKind
+        path: PathKind,
+        localPort: UInt16? = nil
     ) async throws -> QUICLink {
-        let connection = NetworkConnection(to: endpoint, using: QUICSecurity.parameters(identity: identity, limits: limits, port: nil))
+        let connection = NetworkConnection(
+            to: endpoint,
+            using: QUICSecurity.parameters(identity: identity, limits: limits, port: localPort)
+        )
         return try await establish(connection, path: path)
     }
 
@@ -258,6 +264,28 @@ public actor QUICLink: MultiplexedLink {
     public func negotiation() -> TransportNegotiation { negotiationValue }
     public func channelBinding() throws -> Data { binding }
     public func path() -> PathObservation { pathValue }
+
+    public func remoteAddress() -> SocketAddress? {
+        Self.socketAddress(connection.remoteEndpoint)
+    }
+
+    private static func socketAddress(_ endpoint: NWEndpoint?) -> SocketAddress? {
+        guard let endpoint, case .hostPort(let host, let port) = endpoint else { return nil }
+        let text: String
+        switch host {
+        case .ipv4(let address):
+            text = "\(address)"
+        case .ipv6(let address):
+            text = "\(address)"
+        case .name(let name, _):
+            text = name
+        @unknown default:
+            text = "\(host)"
+        }
+        let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !trimmed.isEmpty else { return nil }
+        return SocketAddress(host: trimmed, port: port.rawValue)
+    }
 
     public func openStream(_ direction: StreamDirection) async throws -> any MessageChannel {
         if closed { throw P2PError.connectionClosed }

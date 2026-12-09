@@ -18,6 +18,12 @@ public enum NodeEvent: Sendable, Equatable {
 public enum TrellisProtocol {
     public static let candidates = "trellis.candidates"
     public static let keepalive = "trellis.keepalive"
+    public static let punch = "trellis.punch"
+}
+
+private struct PunchFrame: Codable, Sendable {
+    var step: UInt8
+    var delayMillis: UInt32
 }
 
 public enum ProtocolFrame {
@@ -169,6 +175,15 @@ public actor P2PNode {
     private var auxiliaryTasks: [Task<Void, Never>] = []
     private var idleTasks: [PeerID: Task<Void, Never>] = [:]
     private var upgradeTasks: [PeerID: Task<Void, Never>] = [:]
+    private var punchTasks: [PeerID: Task<Void, Never>] = [:]
+    private var reconnectTasks: [PeerID: Task<Void, Never>] = [:]
+    private var reconnectAttempts: [PeerID: Int] = [:]
+    private var reconnectable: Set<PeerID> = []
+    private var outboundPeers: Set<PeerID> = []
+    private var records: [PeerID: SignedAddressRecord] = [:]
+    private var addressSequence: UInt64 = 0
+    private var publishedRecord: SignedAddressRecord?
+    private var punchWaiters: [PeerID: CheckedContinuation<PunchFrame?, Never>] = [:]
 
     public init(
         identity: any NodeIdentity,
@@ -218,7 +233,7 @@ public actor P2PNode {
             while !Task.isCancelled {
                 do {
                     let link = try await listener.accept()
-                    await self.accept(link)
+                    Task { await self.accept(link) }
                 } catch {
                     return
                 }
@@ -226,7 +241,7 @@ public actor P2PNode {
         }
         relayTask = Task {
             for await link in await self.connector.relayIncoming() {
-                await self.accept(link)
+                Task { await self.accept(link) }
             }
         }
     }
@@ -237,32 +252,36 @@ public actor P2PNode {
         guard sessions.count < limits.maxConnections else {
             throw P2PError.resourceLimit("connection limit \(limits.maxConnections)")
         }
+        outboundPeers.insert(peer)
         var candidates = mergedCandidates(peer)
         candidates.append(contentsOf: await connector.candidates(for: peer))
         candidates.sort { $0.priority > $1.priority }
-        var lastError: Error = P2PError.relayUnavailable("no path to \(peer.hex)")
-        for candidate in candidates where candidate.path != .relay {
-            do {
-                let link = try await connector.connect(peer: peer, candidate: candidate)
-                do {
-                    let (session, assessment, remote) = try await establish(link, role: .initiator, expected: peer)
-                    return await adopt(session, assessment: assessment, identity: remote, address: candidate.address)
-                } catch {
-                    await link.close()
-                    throw error
-                }
-            } catch {
-                lastError = error
+        let direct = candidates.filter { $0.path != .relay }
+        let allowRelay = candidates.contains { $0.path == .relay }
+        let selected = try await selectLink(peer, direct: direct, allowRelay: allowRelay)
+        do {
+            let (session, assessment, remote) = try await establish(selected.link, role: .initiator, expected: peer)
+            let adopted = await adopt(session, assessment: assessment, identity: remote, address: selected.address)
+            if await adopted.path == .relay {
+                await watchUpgrade(adopted)
             }
-        }
-        if candidates.contains(where: { $0.path == .relay }) {
-            let link = try await connector.openRelay(to: peer)
-            let (session, assessment, remote) = try await establish(link, role: .initiator, expected: peer)
-            let adopted = await adopt(session, assessment: assessment, identity: remote, address: nil)
-            await watchUpgrade(adopted)
+            reconnectable.remove(peer)
+            reconnectAttempts[peer] = nil
             return adopted
+        } catch {
+            await selected.link.close()
+            throw error
         }
-        throw lastError
+    }
+
+    /// Installs a signed address record. Returns false when the signature, expiry, or sequence is rejected.
+    @discardableResult
+    public func ingestRecord(_ record: SignedAddressRecord) -> Bool {
+        install(record)
+    }
+
+    public func currentAddressRecord() async throws -> SignedAddressRecord? {
+        try await makeAddressRecord()
     }
 
     public func remember(_ peer: PeerID, candidates: [Candidate]) {
@@ -280,10 +299,11 @@ public actor P2PNode {
     /// Peer exchange is a high-leverage role. Peers without it cannot fill the directory.
     public func ingestPeerExchange(_ exchange: PeerExchange, from peer: PeerID) -> Int {
         guard assignments[peer]?.roles.contains(.peerExchange) == true else { return 0 }
-        for advertisement in exchange.peers {
-            remember(advertisement.peer, candidates: advertisement.candidates)
+        var accepted = 0
+        for advertisement in exchange.peers where install(advertisement.record) {
+            accepted += 1
         }
-        return exchange.peers.count
+        return accepted
     }
 
     public func rememberedCandidates(for peer: PeerID) -> [Candidate] {
@@ -349,6 +369,11 @@ public actor P2PNode {
             for session in sessions.values {
                 await watchUpgrade(session)
             }
+            for peer in reconnectable where sessions[peer] == nil {
+                scheduleReconnect(peer)
+            }
+        } else {
+            for task in reconnectTasks.values { task.cancel() }
         }
     }
 
@@ -359,6 +384,12 @@ public actor P2PNode {
         for task in auxiliaryTasks { task.cancel() }
         for task in idleTasks.values { task.cancel() }
         for task in upgradeTasks.values { task.cancel() }
+        for task in punchTasks.values { task.cancel() }
+        for task in reconnectTasks.values { task.cancel() }
+        for waiter in punchWaiters.values {
+            waiter.resume(returning: nil)
+        }
+        punchWaiters.removeAll()
         for session in sessions.values {
             await session.close()
         }
@@ -404,7 +435,12 @@ public actor P2PNode {
         }
     }
 
-    private func establish(_ link: any MultiplexedLink, role: DirectionRole, expected: PeerID?) async throws -> (PeerSession, TrustAssessment, PeerPublicIdentity) {
+    private func establish(
+        _ link: any MultiplexedLink,
+        role: DirectionRole,
+        expected: PeerID?,
+        timeout: Duration? = nil
+    ) async throws -> (PeerSession, TrustAssessment, PeerPublicIdentity) {
         try HybridTransportPolicy.validate(await link.negotiation())
         let binding = try await link.channelBinding()
         let handshakeChannel: any MessageChannel
@@ -416,7 +452,7 @@ public actor P2PNode {
         let identity = self.identity
         let policy = self.policy
         let trust = self.trust
-        let result = try await withTimeout(limits.handshakeTimeout) {
+        let result = try await withTimeout(timeout ?? limits.handshakeTimeout) {
             try await Handshaker(
                 identity: identity,
                 policy: policy,
@@ -465,7 +501,10 @@ public actor P2PNode {
         if path != .relay {
             upgradeTasks[peer]?.cancel()
             upgradeTasks[peer] = nil
+            punchTasks[peer]?.cancel()
+            punchTasks[peer] = nil
         }
+        reconnectable.remove(peer)
         eventsContinuation.yield(replaced ? .pathChanged(peer, path) : .connected(peer, path))
         startReader(session)
         await watchIdle(session)
@@ -516,37 +555,70 @@ public actor P2PNode {
             Task { await self.tryUpgrade(peer) }
             return
         }
+        if frame.protocolID == TrellisProtocol.punch {
+            await handlePunch(peer, frame.body)
+            return
+        }
         if let handler = handlers[frame.protocolID] {
             await handler(peer, frame.body)
         }
     }
 
     private func publishCandidates(to session: PeerSession) async {
-        let advertised = await connector.localCandidates().filter { candidate in
-            guard let address = candidate.address, !address.host.isEmpty, address.host.count <= 128 else { return false }
-            switch candidate.path {
-            case .lan, .serverReflexive, .portMapped, .peerToPeerWiFi, .wifiAware:
-                return true
-            default:
-                return false
-            }
-        }.prefix(8)
-        guard !advertised.isEmpty, let body = try? JSONEncoder().encode(Array(advertised)) else { return }
+        guard let record = try? await makeAddressRecord(), let body = try? JSONEncoder().encode(record) else { return }
         try? await session.transmit(body, protocolID: TrellisProtocol.candidates, metered: false)
     }
 
+    private func makeAddressRecord() async throws -> SignedAddressRecord? {
+        let advertised = await connector.localCandidates().filter(isPublishable)
+        let now = UInt64(Date().timeIntervalSince1970)
+        if let publishedRecord,
+           publishedRecord.candidates == advertised,
+           publishedRecord.expiresAt > now + 30 {
+            return publishedRecord
+        }
+        guard !advertised.isEmpty else { return nil }
+        addressSequence += 1
+        let record = try SignedAddressRecord.sign(
+            identity: identity,
+            sequence: addressSequence,
+            expiresAt: now + SignedAddressRecord.lifetime,
+            candidates: advertised
+        )
+        publishedRecord = record
+        return record
+    }
+
+    private func isPublishable(_ candidate: Candidate) -> Bool {
+        guard let address = candidate.address, !address.host.isEmpty, address.host.count <= 128 else { return false }
+        switch candidate.path {
+        case .lan, .serverReflexive, .portMapped, .peerToPeerWiFi, .wifiAware:
+            return address.reach != .unusable
+        default:
+            return false
+        }
+    }
+
     private func ingestRemoteCandidates(_ peer: PeerID, _ body: Data) {
-        guard let decoded = try? JSONDecoder().decode([Candidate].self, from: body) else { return }
-        let usable = decoded.filter { candidate in
-            guard let address = candidate.address, !address.host.isEmpty, address.host.count <= 128 else { return false }
-            switch candidate.path {
-            case .lan, .serverReflexive, .portMapped, .peerToPeerWiFi, .wifiAware:
-                return true
-            default:
-                return false
-            }
-        }.prefix(8)
-        remember(peer, candidates: Array(usable))
+        guard let record = try? JSONDecoder().decode(SignedAddressRecord.self, from: body) else { return }
+        guard record.identity.peerID == peer else {
+            _ = install(record)
+            return
+        }
+        _ = install(record)
+    }
+
+    @discardableResult
+    private func install(_ record: SignedAddressRecord) -> Bool {
+        let peer = record.identity.peerID
+        guard record.verify() else { return false }
+        if let existing = records[peer], record.sequence < existing.sequence { return false }
+        records[peer] = record
+        var kept = (directory[peer] ?? []).filter { $0.address == nil && $0.serviceName != nil }
+        kept.append(contentsOf: record.candidates.filter(isPublishable))
+        if kept.isEmpty { kept = record.candidates }
+        directory[peer] = kept
+        return true
     }
 
     private func watchIdle(_ session: PeerSession) async {
@@ -583,16 +655,179 @@ public actor P2PNode {
         guard !suspended, let session = sessions[peer] else { return }
         guard await session.path == .relay else { return }
         let candidates = (directory[peer] ?? []).sorted { $0.priority > $1.priority }
+        let locals = candidates.filter { $0.address?.reach == .local }
+        if await promote(peer, session: session, candidates: locals) { return }
+        let publics = candidates.filter { $0.address?.reach == .publicInternet }
+        if await promote(peer, session: session, candidates: publics) { return }
+        guard outboundPeers.contains(peer), !publics.isEmpty else { return }
+        await startPunch(peer)
+    }
+
+    private func promote(_ peer: PeerID, session: PeerSession, candidates: [Candidate]) async -> Bool {
         for candidate in candidates where candidate.path != .relay {
-            guard let link = try? await connector.connect(peer: peer, candidate: candidate) else { continue }
-            guard let (upgraded, _, _) = try? await establish(link, role: .initiator, expected: peer) else {
+            guard let link = try? await withTimeout(limits.directAttempt, {
+                try await self.connector.connect(peer: peer, candidate: candidate)
+            }) else { continue }
+            guard let (upgraded, _, _) = try? await establish(link, role: .initiator, expected: peer, timeout: limits.directAttempt) else {
                 await link.close()
                 continue
             }
             await session.replace(app: upgraded.takeApp(), link: link, path: await link.path().kind)
             eventsContinuation.yield(.pathChanged(peer, await session.path))
+            punchTasks[peer]?.cancel()
+            punchTasks[peer] = nil
+            return true
+        }
+        return false
+    }
+
+    private func startPunch(_ peer: PeerID) async {
+        guard punchTasks[peer] == nil else { return }
+        punchTasks[peer] = Task { await self.runPunch(peer) }
+    }
+
+    private func runPunch(_ peer: PeerID) async {
+        defer { punchTasks[peer] = nil }
+        guard sessions[peer] != nil else { return }
+        let started = ContinuousClock.now
+        guard let reply = await exchangePunch(peer, frame: PunchFrame(step: 1, delayMillis: 0)), reply.step == 1 else { return }
+        let elapsed = ContinuousClock.now - started
+        let millis = UInt32(min(2_000, max(0, elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000)))
+        try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 2, delayMillis: millis)), protocolID: TrellisProtocol.punch, metered: false)
+        if millis > 0 { try? await Task.sleep(for: .milliseconds(millis)) }
+        guard let session = sessions[peer], await session.path == .relay else { return }
+        let publics = (directory[peer] ?? []).filter { $0.address?.reach == .publicInternet }
+        _ = await promote(peer, session: session, candidates: publics)
+    }
+
+    private func exchangePunch(_ peer: PeerID, frame: PunchFrame) async -> PunchFrame? {
+        await withTaskGroup(of: PunchFrame?.self) { group in
+            group.addTask {
+                await withCheckedContinuation { continuation in
+                    Task { await self.armPunch(peer, frame: frame, continuation: continuation) }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                await self.failPunch(peer)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? nil
+        }
+    }
+
+    private func armPunch(_ peer: PeerID, frame: PunchFrame, continuation: CheckedContinuation<PunchFrame?, Never>) {
+        punchWaiters[peer] = continuation
+        Task { try? await self.sessions[peer]?.transmit(self.punchData(frame), protocolID: TrellisProtocol.punch, metered: false) }
+    }
+
+    private func failPunch(_ peer: PeerID) {
+        punchWaiters.removeValue(forKey: peer)?.resume(returning: nil)
+    }
+
+    private func handlePunch(_ peer: PeerID, _ body: Data) async {
+        guard let frame = try? JSONDecoder().decode(PunchFrame.self, from: body) else { return }
+        if let waiter = punchWaiters.removeValue(forKey: peer) {
+            waiter.resume(returning: frame)
             return
         }
+        if frame.step == 1 {
+            try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 1, delayMillis: 0)), protocolID: TrellisProtocol.punch, metered: false)
+            return
+        }
+        guard frame.step == 2 else { return }
+        if frame.delayMillis > 0 {
+            try? await Task.sleep(for: .milliseconds(frame.delayMillis))
+        }
+        let addresses = (directory[peer] ?? []).compactMap(\.address).filter { $0.reach == .publicInternet }
+        await connector.sendPunchProbes(to: addresses)
+    }
+
+    private func punchData(_ frame: PunchFrame) -> Data {
+        (try? JSONEncoder().encode(frame)) ?? Data()
+    }
+
+    private struct SelectedLink: Sendable {
+        var link: any MultiplexedLink
+        var address: SocketAddress?
+    }
+
+    private func selectLink(_ peer: PeerID, direct: [Candidate], allowRelay: Bool) async throws -> SelectedLink {
+        if direct.isEmpty && !allowRelay {
+            throw P2PError.relayUnavailable("no path to \(peer.hex)")
+        }
+        return try await withThrowingTaskGroup(of: SelectedLink.self) { group in
+            if !direct.isEmpty {
+                group.addTask {
+                    try await self.openFirstDirect(peer, candidates: direct)
+                }
+            }
+            if allowRelay {
+                group.addTask {
+                    let link = try await self.connector.openRelay(to: peer)
+                    return SelectedLink(link: link, address: nil)
+                }
+            }
+            var lastError: Error = P2PError.relayUnavailable("no path to \(peer.hex)")
+            while let result = await group.nextResult() {
+                switch result {
+                case .success(let selected):
+                    group.cancelAll()
+                    return selected
+                case .failure(let error):
+                    lastError = error
+                }
+            }
+            throw lastError
+        }
+    }
+
+    private func openFirstDirect(_ peer: PeerID, candidates: [Candidate]) async throws -> SelectedLink {
+        try await withTimeout(limits.directAttempt) {
+            var last: Error = P2PError.traversalFailed("no direct candidate")
+            for candidate in candidates {
+                do {
+                    let link = try await self.connector.connect(peer: peer, candidate: candidate)
+                    if Task.isCancelled {
+                        await link.close()
+                        throw CancellationError()
+                    }
+                    return SelectedLink(link: link, address: candidate.address)
+                } catch {
+                    last = error
+                }
+            }
+            throw last
+        }
+    }
+
+    private func scheduleReconnect(_ peer: PeerID) {
+        guard !suspended, sessions[peer] == nil, reconnectable.contains(peer) else { return }
+        guard reconnectTasks[peer] == nil else { return }
+        guard recordIsLive(peer) || directory[peer] != nil else { return }
+        reconnectTasks[peer] = Task {
+            var attempt = 0
+            while !Task.isCancelled, attempt < 5 {
+                let shift = min(attempt, 4)
+                try? await Task.sleep(for: .seconds(1 << shift))
+                attempt += 1
+                guard !Task.isCancelled else { return }
+                guard await self.sessions[peer] == nil, await self.reconnectable.contains(peer) else { break }
+                if (try? await self.dial(peer)) != nil { break }
+            }
+            await self.finishReconnect(peer)
+        }
+    }
+
+    private func finishReconnect(_ peer: PeerID) {
+        reconnectTasks[peer] = nil
+    }
+
+    private func recordIsLive(_ peer: PeerID) -> Bool {
+        guard let record = records[peer] else { return false }
+        return record.expiresAt > UInt64(Date().timeIntervalSince1970)
     }
 
     private func dropIfCurrent(_ peer: PeerID, session: PeerSession, reason: String) async {
@@ -608,9 +843,15 @@ public actor P2PNode {
         admissionOrder[peer] = nil
         idleTasks[peer]?.cancel()
         upgradeTasks[peer]?.cancel()
+        punchTasks[peer]?.cancel()
+        punchTasks[peer] = nil
         reassign()
         await applyQuotas()
         eventsContinuation.yield(.disconnected(peer, reason))
+        if outboundPeers.contains(peer) || records[peer] != nil {
+            reconnectable.insert(peer)
+            scheduleReconnect(peer)
+        }
     }
 }
 

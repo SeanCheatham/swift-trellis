@@ -52,13 +52,24 @@ struct DemoMain {
         }
         do {
             let identity = try await loadIdentity(arguments)
-            let connector = SystemConnector(local: identity.publicIdentity.peerID, relay: relay(arguments), port: port)
+            let connector = SystemConnector(
+                identity: identity,
+                relay: relay(arguments),
+                port: port,
+                serviceType: try serviceType(arguments)
+            )
             let node = P2PNode(identity: identity, connector: connector)
             await node.register(protocolID: "trellis.chat", as: Chat.self) { peer, message in
                 print("from \(peer.hex) \(message.text)")
             }
             try await node.listen()
             print("peer \(await node.peerID.hex)")
+            let publishing = node
+            Task {
+                if let record = try? await publishing.currentAddressRecord() {
+                    print("record \(record.text())")
+                }
+            }
             for await event in await node.events {
                 print(describe(event))
             }
@@ -82,11 +93,22 @@ struct DemoMain {
         do {
             let remote = try PeerID(hex: hex)
             let identity = try await loadIdentity(arguments)
-            let connector = SystemConnector(local: identity.publicIdentity.peerID, relay: relay(arguments), port: 0)
+            let connector = SystemConnector(
+                identity: identity,
+                relay: relay(arguments),
+                port: 0,
+                serviceType: try serviceType(arguments)
+            )
             if let address = arguments.option("address") {
                 await connector.addCandidate(Candidate(path: .lan, address: try SocketAddress.parse(address)), for: remote)
             }
             let node = P2PNode(identity: identity, connector: connector)
+            if let encoded = arguments.option("record") {
+                let record = try SignedAddressRecord.parse(encoded)
+                guard await node.ingestRecord(record) else {
+                    throw P2PError.authenticationFailed("address record was rejected")
+                }
+            }
             let session = try await node.dial(remote)
             try await session.send(Chat(text: text), protocolID: "trellis.chat")
             print("peer \(await node.peerID.hex)")
@@ -113,6 +135,11 @@ struct DemoMain {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
             return 1
         }
+    }
+
+    static func serviceType(_ arguments: DemoArguments) throws -> BonjourServiceType {
+        guard let value = arguments.option("service-type") else { return .trellis }
+        return try BonjourServiceType(parsing: value)
     }
 
     static func relay(_ arguments: DemoArguments) -> SocketAddress? {
@@ -162,18 +189,20 @@ struct DemoMain {
 
     Usage:
       p2p-demo identity [--software] [--hybrid] [--identity-file <path>]
-      p2p-demo listen --port <port> [--relay-host <host> --relay-port <port>] [--software]
-      p2p-demo dial --peer <64-hex> [--address <host:port>] [--relay-host <host> --relay-port <port>] [--message <text>]
+      p2p-demo listen --port <port> [--service-type <_name._udp>] [--relay-host <host> --relay-port <port>] [--software]
+      p2p-demo dial --peer <64-hex> [--record <base64>] [--address <host:port>] [--service-type <_name._udp>] [--relay-host <host> --relay-port <port>] [--message <text>]
       p2p-demo simulate
       p2p-demo --help
 
-    listen advertises the node on the local network. dial finds that advertisement, so --address is only needed when Bonjour cannot see the peer. A relay is used when no direct path answers. The relay's UDP reflector defaults to the same host on port 3478.
+    listen advertises the node on the local network and over peer-to-peer Wi-Fi. The Bonjour type defaults to _trellis._udp; an app lists the same string in NSBonjourServices. dial races a direct path with the relay. --record is the signed address record printed by listen. The relay's UDP reflector defaults to the same host on port 3478.
 
     Options:
       --software       Use CryptoKit instead of the Secure Enclave
       --hybrid         Also keep a Secure Enclave or CryptoKit P-256 signing key
       --identity-file  Persist the identity in a file instead of the Keychain
       --dry-run        Print the action and exit
+      --service-type   Bonjour type to advertise and browse (default: _trellis._udp)
+      --record         Signed address record from the remote listen command
       --address        Direct host:port to try before the relay
       --message        Text sent on trellis.chat (default: hello)
 

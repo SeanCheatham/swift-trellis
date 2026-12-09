@@ -273,6 +273,49 @@ enum HelloDecoder {
     }
 }
 
+@Test func signedAddressRecordRejectsTamperingAndExpiry() throws {
+    let identity = try SoftwareNodeIdentity(hybridP256: false)
+    let address = SocketAddress(host: "203.0.113.8", port: 9443)
+    let record = try SignedAddressRecord.sign(
+        identity: identity,
+        sequence: 2,
+        expiresAt: UInt64(Date().timeIntervalSince1970) + 60,
+        candidates: [Candidate(path: .serverReflexive, address: address)]
+    )
+    #expect(record.verify())
+    let text = record.text()
+    let parsed = try SignedAddressRecord.parse(text)
+    #expect(parsed.verify())
+    #expect(parsed.candidates.first?.address == address)
+    var tampered = parsed
+    tampered.candidates = [Candidate(path: .lan, address: SocketAddress(host: "10.0.0.9", port: 1))]
+    #expect(tampered.verify() == false)
+    var expired = record
+    expired.expiresAt = 1
+    #expect(expired.verify() == false)
+}
+
+@Test func relayRegistrationIsBoundToTheConnection() throws {
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let binding = Data(repeating: 9, count: 32)
+    let registration = try RelayRegistration.sign(identity: alice, binding: binding)
+    #expect(registration.verify(binding: binding))
+    #expect(registration.verify(binding: Data(repeating: 8, count: 32)) == false)
+    var forged = registration
+    forged.identity = PeerPublicIdentity(
+        suite: alice.publicIdentity.suite,
+        peerID: PeerID.derived(
+            mldsaPublicKey: Data(repeating: 3, count: PQSizes.mldsaPublicKey),
+            p256PublicKey: nil,
+            encapsulationPublicKey: Data(repeating: 4, count: PQSizes.mlkemPublicKey)
+        ),
+        mldsaPublicKey: alice.publicIdentity.mldsaPublicKey,
+        p256PublicKey: nil,
+        mlkemStaticPublicKey: alice.publicIdentity.mlkemStaticPublicKey
+    )
+    #expect(forged.verify(binding: binding) == false)
+}
+
 private func keyBytes(_ key: SymmetricKey) -> Data {
     key.withUnsafeBytes { Data($0) }
 }

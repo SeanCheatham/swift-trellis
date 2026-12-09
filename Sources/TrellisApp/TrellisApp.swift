@@ -20,6 +20,7 @@ struct ContentView: View {
             Text(model.local.isEmpty ? "Identity appears after Start" : model.local)
                 .font(.system(.body, design: .monospaced))
                 .textSelection(.enabled)
+            TextField("Bonjour service", text: $model.serviceType)
             TextField("Relay host", text: $model.relayHost)
             TextField("Relay port", text: $model.relayPort)
             TextField("Remote PeerID", text: $model.remote)
@@ -56,6 +57,7 @@ struct ContentView: View {
 final class DemoModel {
     var local = ""
     var remote = ""
+    var serviceType = BonjourServiceType.trellis.rawValue
     var relayHost = ""
     var relayPort = "4433"
     var message = "hello"
@@ -74,7 +76,8 @@ final class DemoModel {
                 hybridP256: false
             )
             let relay = relayAddress()
-            let connector = SystemConnector(local: identity.publicIdentity.peerID, relay: relay, port: 9443)
+            let service = try BonjourServiceType(parsing: serviceType)
+            let connector = SystemConnector(identity: identity, relay: relay, port: 9443, serviceType: service)
             let node = P2PNode(identity: identity, connector: connector)
             await node.register(protocolID: "trellis.chat", as: ChatText.self) { _, chat in
                 Task { @MainActor in
@@ -86,6 +89,11 @@ final class DemoModel {
             self.connector = connector
             local = identity.publicIdentity.peerID.hex
             status = "Listening on 9443 (\(identity.backend.rawValue))"
+            Task {
+                if let record = try? await node.currentAddressRecord() {
+                    await MainActor.run { self.log += "record \(record.text())\n" }
+                }
+            }
             Task {
                 for await event in await node.events {
                     let line = Self.describe(event)

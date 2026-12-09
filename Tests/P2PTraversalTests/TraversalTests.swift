@@ -1,6 +1,7 @@
 import Foundation
 import P2PCore
 import P2PCrypto
+import P2PTransport
 import P2PTraversal
 import Testing
 
@@ -86,6 +87,25 @@ import Testing
     #expect(mapping.externalAddress.port != 0)
     let published = await internet.externalAddress(for: socket)
     #expect(published == mapping.externalAddress)
+}
+
+@Test func relayRejectsARegistrationSignedForADifferentConnection() async throws {
+    let relay = RelayServer()
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let binding = Data(repeating: 5, count: 32)
+    let other = Data(repeating: 6, count: 32)
+    let toRelay = MessagePipe(capacity: 65_536)
+    let fromRelay = MessagePipe(capacity: 65_536)
+    await relay.attach(DuplexPipe(send: fromRelay, receive: toRelay), binding: binding)
+    let client = RelayClient(
+        channel: DuplexPipe(send: toRelay, receive: fromRelay),
+        registration: try RelayRegistration.sign(identity: alice, binding: other)
+    )
+    let result = await Task { try await client.register() }.result
+    guard case .failure = result else {
+        Issue.record("registration for a different binding was accepted")
+        return
+    }
 }
 
 @Test func relayKeepsPayloadsOpaqueAndDirectPathUpgrades() async throws {

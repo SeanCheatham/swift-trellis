@@ -44,8 +44,13 @@ struct RelayMain {
                 let link = try await listener.accept()
                 Task {
                     do {
-                        let inbound = try await link.nextInbound()
-                        await relay.attach(inbound.channel)
+                        guard let quic = link as? QUICLink else {
+                            await link.close()
+                            return
+                        }
+                        let inbound = try await quic.nextInbound()
+                        let binding = try await quic.channelBinding()
+                        await relay.attach(inbound.channel, binding: binding, observed: quic.remoteAddress())
                     } catch {
                         await link.close()
                     }

@@ -4,8 +4,8 @@ import P2PCrypto
 import P2PTransport
 
 public enum RelayFrame: Sendable, Equatable {
-    case register(PeerID)
-    case registered
+    case register(RelayRegistration)
+    case registered(observed: SocketAddress?)
     case dial(PeerID)
     case incoming(from: PeerID, circuit: Data)
     case accept(Data)
@@ -19,11 +19,18 @@ public enum RelayFrame: Sendable, Equatable {
     public func encode() -> Data {
         var writer = ByteWriter()
         switch self {
-        case .register(let peer):
+        case .register(let registration):
             writer.u8(1)
-            writer.bytes(peer.bytes)
-        case .registered:
+            registration.encode(into: &writer)
+        case .registered(let observed):
             writer.u8(2)
+            if let observed {
+                writer.u8(1)
+                writer.len16(Data(observed.host.utf8))
+                writer.u16(observed.port)
+            } else {
+                writer.u8(0)
+            }
         case .dial(let peer):
             writer.u8(3)
             writer.bytes(peer.bytes)
@@ -59,9 +66,11 @@ public enum RelayFrame: Sendable, Equatable {
         var reader = ByteReader(data)
         switch try reader.u8() {
         case 1:
-            return .register(try PeerID(bytes: reader.take(32)))
+            return .register(try RelayRegistration.decode(from: &reader))
         case 2:
-            return .registered
+            guard try reader.u8() == 1 else { return .registered(observed: nil) }
+            let host = String(decoding: try reader.len16(), as: UTF8.self)
+            return .registered(observed: SocketAddress(host: host, port: try reader.u16()))
         case 3:
             return .dial(try PeerID(bytes: reader.take(32)))
         case 4:
@@ -102,15 +111,15 @@ public actor RelayServer {
 
     public init() {}
 
-    public func attach(_ channel: any MessageChannel) {
-        Task { await self.read(channel) }
+    public func attach(_ channel: any MessageChannel, binding: Data, observed: SocketAddress? = nil) {
+        Task { await self.read(channel, binding: binding, observed: observed) }
     }
 
     public func stop() {
         clients.removeAll()
     }
 
-    private func read(_ channel: any MessageChannel) async {
+    private func read(_ channel: any MessageChannel, binding: Data, observed: SocketAddress?) async {
         var local: PeerID?
         while true {
             let bytes: Data
@@ -122,10 +131,15 @@ public actor RelayServer {
             }
             guard let frame = try? RelayFrame.decode(bytes) else { continue }
             switch frame {
-            case .register(let peer):
+            case .register(let registration):
+                guard registration.verify(binding: binding) else {
+                    try? await channel.send(RelayFrame.error("registration rejected").encode())
+                    continue
+                }
+                let peer = registration.identity.peerID
                 local = peer
                 clients[peer] = channel
-                try? await channel.send(RelayFrame.registered.encode())
+                try? await channel.send(RelayFrame.registered(observed: observed).encode())
             case .dial(let remote):
                 guard let local else { continue }
                 guard let target = clients[remote] else {
@@ -175,9 +189,11 @@ public struct IncomingCircuit: Sendable, Equatable {
 public actor RelayClient {
     private let channel: any MessageChannel
     public let local: PeerID
+    private let registration: RelayRegistration
     private var reader: Task<Void, Never>?
-    private var registeredWaiters: [CheckedContinuation<Void, Error>] = []
+    private var registeredWaiters: [CheckedContinuation<SocketAddress?, Error>] = []
     private var registered = false
+    private var registeredAddress: SocketAddress?
     private var acceptWaiters: [CheckedContinuation<Data, Error>] = []
     private var acceptBuffer: [Data] = []
     private var incomingWaiters: [CheckedContinuation<IncomingCircuit, Error>] = []
@@ -186,9 +202,10 @@ public actor RelayClient {
     private var dialing = false
     private var dialQueue: [CheckedContinuation<Void, Error>] = []
 
-    public init(channel: any MessageChannel, local: PeerID) {
+    public init(channel: any MessageChannel, registration: RelayRegistration) {
         self.channel = channel
-        self.local = local
+        self.registration = registration
+        self.local = registration.identity.peerID
     }
 
     public func start() {
@@ -196,11 +213,14 @@ public actor RelayClient {
         reader = Task { await self.read() }
     }
 
-    public func register() async throws {
+    @discardableResult
+    public func register() async throws -> SocketAddress? {
         start()
-        if registered { return }
-        try await channel.send(RelayFrame.register(local).encode())
-        try await withCheckedThrowingContinuation { registeredWaiters.append($0) }
+        if registered { return registeredAddress }
+        try await channel.send(RelayFrame.register(registration).encode())
+        let observed = try await withCheckedThrowingContinuation { registeredWaiters.append($0) }
+        registeredAddress = observed
+        return observed
     }
 
     public func dial(_ peer: PeerID) async throws -> CircuitChannel {
@@ -262,11 +282,12 @@ public actor RelayClient {
             }
             guard let frame = try? RelayFrame.decode(bytes) else { continue }
             switch frame {
-            case .registered:
+            case .registered(let observed):
                 registered = true
+                registeredAddress = observed
                 let waiters = registeredWaiters
                 registeredWaiters.removeAll()
-                for waiter in waiters { waiter.resume() }
+                for waiter in waiters { waiter.resume(returning: observed) }
             case .incoming(let from, let circuit):
                 let call = IncomingCircuit(from: from, circuit: circuit)
                 if incomingWaiters.isEmpty {
@@ -389,5 +410,92 @@ public enum PortMappingClient {
             externalAddress: SocketAddress(host: externalHost, port: parsed.externalPort),
             lifetime: parsed.lifetime
         )
+    }
+
+    public static func pcp(
+        socket: any DatagramSocket,
+        gateway: SocketAddress,
+        clientIPv4: UInt32,
+        internalPort: UInt16,
+        externalHost: String,
+        lifetime: UInt32 = 3_600
+    ) async throws -> PortMapping {
+        let request = NATMappingCodec.pcpMapRequest(
+            clientIPv4: clientIPv4,
+            internalPort: internalPort,
+            suggestedExternal: internalPort,
+            lifetime: lifetime,
+            nonce: SystemRandom.bytes(12)
+        )
+        try await socket.send(request, to: gateway)
+        let response = try await socket.receive()
+        let parsed = try NATMappingCodec.parsePCPMapResponse(response.payload)
+        return PortMapping(
+            method: .pcp,
+            internalPort: internalPort,
+            externalAddress: SocketAddress(host: externalHost, port: parsed.externalPort),
+            lifetime: parsed.lifetime
+        )
+    }
+
+    public static func upnp(
+        internalClient: String,
+        internalPort: UInt16,
+        lifetime: UInt32 = 3_600
+    ) async throws -> PortMapping {
+        let socket = try await SystemDatagramSocket.bind(port: 0)
+        try await socket.send(UPnPMapping.searchRequest(), to: SocketAddress(host: "239.255.255.250", port: 1900))
+        let reply = try await socket.receive()
+        await socket.close()
+        let text = String(decoding: reply.payload, as: UTF8.self)
+        guard let location = UPnPMapping.location(in: text), let locationURL = URL(string: location) else {
+            throw P2PError.traversalFailed("UPnP discovery had no LOCATION")
+        }
+        let description = try await http(locationURL)
+        let xml = String(decoding: description, as: UTF8.self)
+        guard let control = UPnPMapping.controlURL(in: xml, base: location), let controlURL = URL(string: control) else {
+            throw P2PError.traversalFailed("UPnP description had no control URL")
+        }
+        let ipBody = try await soap(controlURL, action: "GetExternalIPAddress", body: UPnPMapping.externalIPBody())
+        guard let externalHost = UPnPMapping.externalIP(in: String(decoding: ipBody, as: UTF8.self)),
+              HostReach.of(externalHost) == .publicInternet else {
+            throw P2PError.traversalFailed("UPnP external address is not public")
+        }
+        let mapped = UPnPMapping.addPortMappingBody(
+            externalPort: internalPort,
+            internalClient: internalClient,
+            internalPort: internalPort,
+            lifetime: lifetime
+        )
+        _ = try await soap(controlURL, action: "AddPortMapping", body: mapped)
+        return PortMapping(
+            method: .upnp,
+            internalPort: internalPort,
+            externalAddress: SocketAddress(host: externalHost, port: internalPort),
+            lifetime: lifetime
+        )
+    }
+
+    private static func http(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        request.httpMethod = "GET"
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw P2PError.traversalFailed("UPnP description request failed")
+        }
+        return data
+    }
+
+    private static func soap(_ url: URL, action: String, body: Data) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        request.httpMethod = "POST"
+        request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+        request.setValue("\"urn:schemas-upnp-org:service:WANIPConnection:1#\(action)\"", forHTTPHeaderField: "SOAPAction")
+        request.httpBody = body
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw P2PError.traversalFailed("UPnP \(action) failed")
+        }
+        return data
     }
 }

@@ -147,10 +147,16 @@ import Testing
     #expect(await nodeA.roles(of: bobID) == .connect)
     #expect(await nodeA.relayPriority(of: bobID) == 1)
     #expect(await nodeA.routingPeers().isEmpty)
-    let stranger = try PeerID(bytes: Data(repeating: 4, count: 32))
-    let exchange = PeerExchange(peers: [PeerAdvertisement(peer: stranger, candidates: [Candidate(path: .lan)])])
+    let stranger = try SoftwareNodeIdentity(hybridP256: false)
+    let record = try SignedAddressRecord.sign(
+        identity: stranger,
+        sequence: 1,
+        expiresAt: UInt64(Date().timeIntervalSince1970) + 60,
+        candidates: [Candidate(path: .lan)]
+    )
+    let exchange = PeerExchange(peers: [PeerAdvertisement(record: record)])
     #expect(await nodeA.ingestPeerExchange(exchange, from: bobID) == 0)
-    #expect(await nodeA.rememberedCandidates(for: stranger).isEmpty)
+    #expect(await nodeA.rememberedCandidates(for: stranger.publicIdentity.peerID).isEmpty)
 
     let denied = await Task { try await session.send(ChatNote(text: "hello"), protocolID: "chat") }.result
     guard case .failure(let error) = denied else {
@@ -177,7 +183,7 @@ import Testing
     #expect(await nodeA.relayPriority(of: bobID) == 100)
     #expect(await nodeA.trustTier(of: bobID) == .elevated)
     #expect(await nodeA.ingestPeerExchange(exchange, from: bobID) == 1)
-    #expect(await nodeA.rememberedCandidates(for: stranger).count == 1)
+    #expect(await nodeA.rememberedCandidates(for: stranger.publicIdentity.peerID).count == 1)
     #expect(await nodeA.routingPeers() == [bobID])
 }
 
