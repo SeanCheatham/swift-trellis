@@ -29,11 +29,16 @@ public actor MemoryKeychain: KeychainStoring {
 /// Stores the identity record as a generic password that is not synchronized and
 /// is available after the first unlock. Secure Enclave key bytes in that record are
 /// opaque key references, not exportable seeds.
+///
+/// `service` is the app's keychain service. `accessGroup` shares the item with an
+/// app extension or login item in the same keychain access group.
 public struct SystemKeychain: KeychainStoring {
     public var service: String
+    public var accessGroup: String?
 
-    public init(service: String = "com.swift-trellis.identity") {
+    public init(service: String, accessGroup: String? = nil) {
         self.service = service
+        self.accessGroup = accessGroup
     }
 
     public func save(account: String, data: Data) async throws {
@@ -70,10 +75,14 @@ public struct SystemKeychain: KeychainStoring {
     }
 
     private func base(_ account: String) -> [String: Any] {
-        [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
     }
 }

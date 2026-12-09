@@ -183,6 +183,49 @@ struct FixedRandom: RandomSource {
     #expect(a.peer.peerID == bob.publicIdentity.peerID)
 }
 
+@Test func contactCardRoundTripsAndRejectsATamperedName() async throws {
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let record = try SignedAddressRecord.sign(
+        identity: alice,
+        sequence: 1,
+        expiresAt: UInt64(Date().timeIntervalSince1970) + 60,
+        candidates: [Candidate(path: .lan, address: SocketAddress(host: "10.1.1.8", port: 9))]
+    )
+    let card = try ContactCard.sign(
+        identity: alice,
+        displayName: "Alice",
+        relay: SocketAddress(host: "203.0.113.10", port: 4433),
+        addressRecord: record
+    )
+    let parsed = try ContactCard.parse(card.text())
+    #expect(parsed.verify())
+    #expect(parsed.displayName == "Alice")
+    #expect(parsed.identity.peerID == alice.publicIdentity.peerID)
+    var tampered = parsed
+    tampered.displayName = "Mallory"
+    #expect(tampered.verify() == false)
+}
+
+@Test func confirmingTrustOnFirstUsePinsOnlyAfterAdmission() async throws {
+    let policy = TrustOnFirstUsePolicy(requiresConfirmation: true)
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    try await policy.evaluate(alice.publicIdentity)
+    #expect(await policy.assessment(for: alice.publicIdentity) == .unverified)
+    #expect(await policy.snapshot().isEmpty)
+    await policy.didAdmit(alice.publicIdentity)
+    let assessment = await policy.assessment(for: alice.publicIdentity)
+    #expect(assessment.introduced)
+    #expect(assessment.tier == .routing)
+    await policy.didReject(alice.publicIdentity)
+    #expect(await policy.snapshot()[alice.publicIdentity.peerID] != nil)
+
+    let bob = try SoftwareNodeIdentity(hybridP256: false)
+    try await policy.evaluate(bob.publicIdentity)
+    await policy.didReject(bob.publicIdentity)
+    #expect(await policy.snapshot()[bob.publicIdentity.peerID] == nil)
+    #expect(await policy.assessment(for: bob.publicIdentity) == .unverified)
+}
+
 @Test func tofuPinsFirstKeyAndRejectsRotation() async throws {
     let policy = TrustOnFirstUsePolicy()
     let alice = try SoftwareNodeIdentity(hybridP256: false)

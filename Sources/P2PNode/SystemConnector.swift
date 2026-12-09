@@ -6,15 +6,20 @@ import P2PCrypto
 import P2PDiscovery
 import P2PTransport
 import P2PTraversal
+#if os(macOS)
+import AppKit
+#endif
 
 /// QUIC connector used by apps. A direct path and the relay are raced.
 /// The relay circuit stays end to end encrypted.
 ///
 /// `port` 0 lets the system pick the UDP port. `listen` reports the bound port.
 /// `reflect` nil sends reflexive probes to the active relay host on UDP 3478.
-/// `relays` are tried after `relay`. `serviceType` must match an `NSBonjourServices` entry.
+/// `relays` are tried after `relay`. `serviceType` must match an `NSBonjourServices` entry when local network discovery is on.
+/// `browseLocalNetwork` and `advertiseLocalNetwork` default to false, so a relay-only app does not prompt for local network access.
 /// `wifiAwareService` runs only on iOS, and only when that name is in both
 /// `WAPublishableService.allServices` and `WASubscribableService.allServices`. Otherwise that path stays inactive.
+/// On macOS, host sleep and wake are observed here and published on `lifecycle()`.
 public actor SystemConnector: NodeConnector {
     private let limits: ResourceLimits
     private let identity: any NodeIdentity
@@ -51,6 +56,17 @@ public actor SystemConnector: NodeConnector {
     private var pathKey = ""
     private var sawUnsatisfied = false
     private var wifi: WiFiAwareSession = .inactive
+    private let browseLocalNetwork: Bool
+    private let advertiseLocalNetwork: Bool
+    private var mappingStatus: PortMappingStatus = .unknown
+    private var lastRelay: RelayAvailability?
+    private let relayStateContinuation: AsyncStream<RelayAvailability>.Continuation
+    private let relayStateStream: AsyncStream<RelayAvailability>
+    private let lifecycleContinuation: AsyncStream<LifecycleSignal>.Continuation
+    private let lifecycleStream: AsyncStream<LifecycleSignal>
+    #if os(macOS)
+    private var workspaceObservers: [NSObjectProtocol] = []
+    #endif
 
     public init(
         identity: any NodeIdentity,
@@ -60,7 +76,9 @@ public actor SystemConnector: NodeConnector {
         reflect: SocketAddress? = nil,
         port: UInt16 = 0,
         serviceType: BonjourServiceType = .trellis,
-        wifiAwareService: String? = nil
+        wifiAwareService: String? = nil,
+        browseLocalNetwork: Bool = false,
+        advertiseLocalNetwork: Bool = false
     ) {
         self.identity = identity
         self.local = identity.publicIdentity.peerID
@@ -73,6 +91,14 @@ public actor SystemConnector: NodeConnector {
         self.reflect = reflect
         self.port = port
         self.discovery = BonjourDiscovery(serviceType: serviceType)
+        self.browseLocalNetwork = browseLocalNetwork
+        self.advertiseLocalNetwork = advertiseLocalNetwork
+        let relayStates = AsyncStream.makeStream(of: RelayAvailability.self, bufferingPolicy: .bufferingNewest(8))
+        relayStateStream = relayStates.stream
+        relayStateContinuation = relayStates.continuation
+        let lifecycle = AsyncStream.makeStream(of: LifecycleSignal.self, bufferingPolicy: .bufferingNewest(8))
+        lifecycleStream = lifecycle.stream
+        lifecycleContinuation = lifecycle.continuation
         let incoming = AsyncStream.makeStream(of: (any MultiplexedLink).self, bufferingPolicy: .bufferingNewest(16))
         relayStream = incoming.stream
         relayContinuation = incoming.continuation
@@ -92,9 +118,13 @@ public actor SystemConnector: NodeConnector {
             Task { await self.handlePath(path) }
         }
         monitor.start(queue: DispatchQueue(label: "com.swift-trellis.path"))
+        let browse = browseLocalNetwork
         Task {
             await self.discovery.ignore(peer)
-            await self.discovery.start()
+            if browse {
+                await self.discovery.start()
+            }
+            await self.installHostLifecycle()
         }
     }
 
@@ -146,8 +176,30 @@ public actor SystemConnector: NodeConnector {
         pathMonitor = nil
         wifi.stop()
         await discovery.stop()
+        #if os(macOS)
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        #endif
         relayContinuation.finish()
         initiatedContinuation.finish()
+        relayStateContinuation.finish()
+        lifecycleContinuation.finish()
+    }
+
+    public func lifecycle() async -> AsyncStream<LifecycleSignal> { lifecycleStream }
+
+    public func relayAvailability() async -> AsyncStream<RelayAvailability> { relayStateStream }
+
+    public func transportStatus() async -> TransportStatus {
+        let candidates = await localCandidates()
+        return TransportStatus(portMapping: mappingStatus, relay: lastRelay, localCandidates: candidates)
+    }
+
+    public func preferRelay(_ address: SocketAddress) async {
+        await setRelay(address)
     }
 
     public func addCandidate(_ candidate: Candidate, for peer: PeerID) {
@@ -185,8 +237,10 @@ public actor SystemConnector: NodeConnector {
     }
 
     public func candidates(for peer: PeerID) async -> [Candidate] {
-        await discovery.start()
-        if extras[peer] == nil, await discovery.endpoint(for: peer) == nil {
+        if browseLocalNetwork {
+            await discovery.start()
+        }
+        if browseLocalNetwork, extras[peer] == nil, await discovery.endpoint(for: peer) == nil {
             let wait = await discovery.remainingWarmup()
             if wait > .zero {
                 try? await Task.sleep(for: wait)
@@ -218,11 +272,14 @@ public actor SystemConnector: NodeConnector {
 
     public func listen() async throws -> any ListeningLink {
         let identity = try EphemeralTLSIdentity.make()
+        let advertisement = advertiseLocalNetwork
+            ? BonjourAdvertisement.service(peer: local, type: serviceType)
+            : nil
         let listener = try await QUICListener.listen(
             port: port,
             identity: identity,
             limits: limits,
-            advertise: BonjourAdvertisement.service(peer: local, type: serviceType)
+            advertise: advertisement
         )
         listenerPort = await listener.port
         probedPort = nil
@@ -292,6 +349,7 @@ public actor SystemConnector: NodeConnector {
             do {
                 let client = try await openRelayClient(relayAddresses[index])
                 relayIndex = index
+                noteRelay(.available(relayAddresses[index]))
                 TrellisLog.connector.info("relay registered \(TrellisLog.prefix(self.local), privacy: .public)")
                 return client
             } catch {
@@ -361,6 +419,7 @@ public actor SystemConnector: NodeConnector {
         relayClient = nil
         relayReader = nil
         relayLink = nil
+        noteRelay(.unavailable(.relayUnavailable("relay connection dropped")))
         TrellisLog.connector.info("relay connection dropped")
         guard acceptingRelay, !quiesced, !shutDown else { return }
         if reservation == nil {
@@ -402,7 +461,10 @@ public actor SystemConnector: NodeConnector {
                 } catch {
                     let shift = min(attempt, 4)
                     attempt += 1
-                    if attempt >= 8 { break }
+                    if attempt >= 8 {
+                        self.noteRelay(.unavailable(.relayUnavailable("relay registration failed")))
+                        break
+                    }
                     try? await Task.sleep(for: .seconds(1 << shift))
                 }
             }
@@ -481,16 +543,27 @@ public actor SystemConnector: NodeConnector {
         lanHosts = LocalAddresses.current()
         reflectorObservations = []
         mapped = nil
-        guard listenerPort != 0 else { return }
-        if let target = reflectTarget(), let socket = try? await SystemDatagramSocket.bind(port: listenerPort) {
-            if let first = await observe(socket, target: target) { reflectorObservations.append(first) }
-            if let second = await observe(socket, target: target) { reflectorObservations.append(second) }
-            await socket.close()
+        guard listenerPort != 0 else {
+            mappingStatus = .skipped("listener is not bound")
+            return
+        }
+        mappingStatus = .unknown
+        if let target = reflectTarget() {
+            if let socket = try? await SystemDatagramSocket.bind(port: listenerPort) {
+                if let first = await observe(socket, target: target) { reflectorObservations.append(first) }
+                if let second = await observe(socket, target: target) { reflectorObservations.append(second) }
+                await socket.close()
+            } else {
+                mappingStatus = .skipped("probe socket was not permitted")
+            }
         }
         let hinted = reflectorObservations.first?.host ?? relayObserved?.host
         if let mapping = await mapPort(externalHost: hinted) {
             mapped = mapping
+            mappingStatus = .mapped(mapping.externalAddress, mapping.method)
             scheduleRenewal(mapping.lifetime)
+        } else if mappingStatus == .unknown {
+            mappingStatus = .skipped("router mapping was not available")
         }
     }
 
@@ -565,6 +638,31 @@ public actor SystemConnector: NodeConnector {
         try await withTimeout(timeout) {
             try await socket.receive()
         }
+    }
+
+    private func noteRelay(_ availability: RelayAvailability) {
+        lastRelay = availability
+        relayStateContinuation.yield(availability)
+    }
+
+    private func installHostLifecycle() {
+        guard !shutDown else { return }
+        #if os(macOS)
+        guard workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        let sleep = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+            Task { await self?.noteHostLifecycle(.willSleep) }
+        }
+        let wake = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            Task { await self?.noteHostLifecycle(.didWake) }
+        }
+        workspaceObservers = [sleep, wake]
+        #endif
+    }
+
+    private func noteHostLifecycle(_ signal: LifecycleSignal) async {
+        await handle(signal)
+        lifecycleContinuation.yield(signal)
     }
 }
 

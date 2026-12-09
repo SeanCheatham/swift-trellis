@@ -249,6 +249,8 @@ public struct ResourceLimits: Sendable, Equatable {
     public var upgradeInterval: Duration
     /// Budget for every direct candidate together, raced against the relay.
     public var directAttempt: Duration
+    /// Largest app payload accepted on the shared control channel. Larger bodies belong on `openStream`.
+    public var maxControlBytes: Int
 
     public init(
         maxConnections: Int = 32,
@@ -258,7 +260,8 @@ public struct ResourceLimits: Sendable, Equatable {
         idleTimeout: Duration = .seconds(60),
         handshakeTimeout: Duration = .seconds(10),
         upgradeInterval: Duration = .seconds(15),
-        directAttempt: Duration = .milliseconds(1500)
+        directAttempt: Duration = .milliseconds(1500),
+        maxControlBytes: Int = 65_536
     ) {
         self.maxConnections = maxConnections
         self.maxStreamsPerConnection = maxStreamsPerConnection
@@ -268,6 +271,7 @@ public struct ResourceLimits: Sendable, Equatable {
         self.handshakeTimeout = handshakeTimeout
         self.upgradeInterval = upgradeInterval
         self.directAttempt = directAttempt
+        self.maxControlBytes = maxControlBytes
     }
 
     public static let `default` = ResourceLimits()

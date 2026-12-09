@@ -1,5 +1,6 @@
 import Foundation
 import P2PCore
+import P2PTraversal
 
 public enum NATBehavior: String, Sendable, Codable, Equatable {
     case fullCone

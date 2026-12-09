@@ -1,4 +1,5 @@
 import Foundation
+import P2PLab
 import P2PNode
 
 @main
@@ -52,11 +53,14 @@ struct DemoMain {
         }
         do {
             let identity = try await loadIdentity(arguments)
+            let localNetwork = !arguments.flag("no-local-network")
             let connector = SystemConnector(
                 identity: identity,
                 relay: relay(arguments),
                 port: port,
-                serviceType: try serviceType(arguments)
+                serviceType: try serviceType(arguments),
+                browseLocalNetwork: localNetwork,
+                advertiseLocalNetwork: localNetwork
             )
             let node = P2PNode(identity: identity, connector: connector)
             await node.register(protocolID: "trellis.chat", as: Chat.self) { peer, message in
@@ -70,7 +74,7 @@ struct DemoMain {
                     print("record \(record.text())")
                 }
             }
-            for await event in await node.events {
+            for await event in await node.subscribe() {
                 print(describe(event))
             }
             return 0
@@ -93,11 +97,14 @@ struct DemoMain {
         do {
             let remote = try PeerID(hex: hex)
             let identity = try await loadIdentity(arguments)
+            let localNetwork = !arguments.flag("no-local-network")
             let connector = SystemConnector(
                 identity: identity,
                 relay: relay(arguments),
                 port: 0,
-                serviceType: try serviceType(arguments)
+                serviceType: try serviceType(arguments),
+                browseLocalNetwork: localNetwork,
+                advertiseLocalNetwork: localNetwork
             )
             if let address = arguments.option("address") {
                 await connector.addCandidate(Candidate(path: .lan, address: try SocketAddress.parse(address)), for: remote)
@@ -159,7 +166,7 @@ struct DemoMain {
             )
         }
         return try await NodeIdentityFactory.loadOrCreate(
-            keychain: SystemKeychain(),
+            keychain: SystemKeychain(service: "com.swift-trellis.demo"),
             preferSecureEnclave: !software,
             hybridP256: arguments.flag("hybrid")
         )
@@ -175,10 +182,24 @@ struct DemoMain {
             return "connected \(peer.hex) \(path.rawValue)"
         case .pathChanged(let peer, let path):
             return "path \(peer.hex) \(path.rawValue)"
-        case .disconnected(let peer, let reason):
-            return "disconnected \(peer.hex) \(reason)"
+        case .disconnected(let peer, let end):
+            return "disconnected \(peer.hex) \(end)"
+        case .reconnecting(let peer, let attempt):
+            return "reconnecting \(peer.hex) \(attempt)"
+        case .handshakeFailed(let peer, let error):
+            return "handshake failed \(peer?.hex ?? "-") \(error)"
+        case .relayAvailable(let address):
+            return "relay available \(address)"
+        case .relayUnavailable(let error):
+            return "relay unavailable \(error)"
+        case .admissionRequested(let peer):
+            return "admission \(peer.hex)"
+        case .pathUpgradeFailed(let peer):
+            return "upgrade failed \(peer.hex)"
         case .messageDropped(let peer, let protocolID):
             return "dropped \(peer.hex) \(protocolID)"
+        case .unhandled(let peer, let protocolID):
+            return "unhandled \(peer.hex) \(protocolID)"
         case .lifecycle(let signal):
             return "lifecycle \(signal)"
         }
@@ -202,6 +223,7 @@ struct DemoMain {
       --identity-file  Persist the identity in a file instead of the Keychain
       --dry-run        Print the action and exit
       --service-type   Bonjour type to advertise and browse (default: _trellis._udp)
+      --no-local-network  Do not browse or advertise on the local network
       --record         Signed address record from the remote listen command
       --address        Direct host:port to try before the relay
       --message        Text sent on trellis.chat (default: hello)

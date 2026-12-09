@@ -1,7 +1,9 @@
 import Foundation
 import P2PCore
 import P2PCrypto
+import P2PRelayServer
 import P2PTransport
+import P2PTraversal
 
 public struct ConnectivityReport: Sendable, Equatable {
     public var relayDelivered: Bool

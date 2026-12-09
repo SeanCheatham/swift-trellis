@@ -1,5 +1,6 @@
 import Foundation
 import P2PCore
+import P2PRelayServer
 import P2PTransport
 import P2PTraversal
 

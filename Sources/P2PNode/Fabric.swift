@@ -25,6 +25,14 @@ public protocol NodeConnector: Sendable {
     func sendPunchProbes(to addresses: [SocketAddress], token: Data, local: PeerID) async
     /// Background, foreground, sleep, and wake. `P2PNode.handle` forwards here.
     func handle(_ signal: LifecycleSignal) async
+    /// Host sleep and wake observed by the connector. Empty when the connector does not watch the host.
+    func lifecycle() async -> AsyncStream<LifecycleSignal>
+    /// Relay circuit up and down. Empty when no relay is configured.
+    func relayAvailability() async -> AsyncStream<RelayAvailability>
+    /// Mapping, relay, and local candidates for an app diagnostics panel.
+    func transportStatus() async -> TransportStatus
+    /// Uses `address` as the primary relay. A contact card's relay hint calls this.
+    func preferRelay(_ address: SocketAddress) async
     /// Releases listeners, relay circuits, and discovery.
     func shutdown() async
 }
@@ -44,90 +52,19 @@ extension NodeConnector {
 
     public func handle(_ signal: LifecycleSignal) async {}
 
+    public func lifecycle() async -> AsyncStream<LifecycleSignal> {
+        AsyncStream { $0.finish() }
+    }
+
+    public func relayAvailability() async -> AsyncStream<RelayAvailability> {
+        AsyncStream { $0.finish() }
+    }
+
+    public func transportStatus() async -> TransportStatus {
+        TransportStatus(portMapping: .unknown, relay: nil, localCandidates: [])
+    }
+
+    public func preferRelay(_ address: SocketAddress) async {}
+
     public func shutdown() async {}
-}
-
-public actor InProcessFabric {
-    private var inbox: [PeerID: [any MultiplexedLink]] = [:]
-    private var waiters: [PeerID: [CheckedContinuation<any MultiplexedLink, Error>]] = [:]
-
-    public init() {}
-
-    func deliver(_ link: any MultiplexedLink, to peer: PeerID) {
-        if var pending = waiters[peer], !pending.isEmpty {
-            pending.removeFirst().resume(returning: link)
-            waiters[peer] = pending
-        } else {
-            inbox[peer, default: []].append(link)
-        }
-    }
-
-    func next(for peer: PeerID) async throws -> any MultiplexedLink {
-        if var pending = inbox[peer], !pending.isEmpty {
-            let link = pending.removeFirst()
-            inbox[peer] = pending
-            return link
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            waiters[peer, default: []].append(continuation)
-        }
-    }
-}
-
-public struct InProcessConnector: NodeConnector {
-    public let fabric: InProcessFabric
-    public let local: PeerID
-    public var limits: ResourceLimits
-
-    public init(fabric: InProcessFabric, local: PeerID, limits: ResourceLimits = .default) {
-        self.fabric = fabric
-        self.local = local
-        self.limits = limits
-    }
-
-    public func candidates(for peer: PeerID) async -> [Candidate] {
-        [Candidate(path: .loopback, address: SocketAddress(host: "in-process", port: 1))]
-    }
-
-    public func connect(peer: PeerID, candidate: Candidate) async throws -> any MultiplexedLink {
-        let (local, remote) = FramedLink.pair(limits: limits, path: candidate.path)
-        await fabric.deliver(remote, to: peer)
-        return local
-    }
-
-    public func listen() async throws -> any ListeningLink {
-        InProcessListener(fabric: fabric, peer: local)
-    }
-
-    public func openRelay(to peer: PeerID) async throws -> any MultiplexedLink {
-        throw P2PError.relayUnavailable("in-process connector has no relay")
-    }
-
-    public func relayIncoming() async -> AsyncStream<any MultiplexedLink> {
-        AsyncStream { continuation in
-            continuation.finish()
-        }
-    }
-}
-
-public actor InProcessListener: ListeningLink {
-    private let fabric: InProcessFabric
-    private let peer: PeerID
-    private var stopped = false
-
-    init(fabric: InProcessFabric, peer: PeerID) {
-        self.fabric = fabric
-        self.peer = peer
-    }
-
-    public var port: UInt16 { 0 }
-
-    public func accept() async throws -> any MultiplexedLink {
-        if stopped { throw P2PError.connectionClosed }
-        return try await fabric.next(for: peer)
-    }
-
-    public func stop() {
-        stopped = true
-    }
 }

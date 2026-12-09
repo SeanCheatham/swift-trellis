@@ -1,23 +1,39 @@
 import Foundation
 import P2PNode
 import Testing
+import TrellisTesting
 
-@Test func openAndPinnedPoliciesStayUnrestrictedWithoutCloudKit() async throws {
+@Test func authenticatedPeersStayAtConnectAndInvitesAreIntroduced() async throws {
     let identity = try syntheticIdentity(1)
     let stranger = try syntheticIdentity(2)
     let open = OpenPolicy()
-    let openAssessment = await open.assessment(for: identity)
-    #expect(openAssessment == .unrestricted)
+    #expect(await open.assessment(for: identity) == .unverified)
     try await open.evaluate(stranger)
 
     let pinned = PinnedKeysPolicy(identities: [identity])
-    #expect(await pinned.assessment(for: identity) == .unrestricted)
+    let introduced = await pinned.assessment(for: identity)
+    #expect(introduced.tier == .routing)
+    #expect(introduced.introduced)
+    #expect(introduced.enforceFairness)
+    #expect(await pinned.assessment(for: stranger) == .unverified)
     do {
         try await pinned.evaluate(stranger)
         Issue.record("unpinned peer was accepted")
     } catch let error as P2PError {
         #expect(error == .trustRejected(stranger.peerID))
     }
+
+    let invited = TrustAssessment(tier: .routing, enforceFairness: true, introduced: true)
+    let assigned = PeeringPolicy().assign([
+        AdmittedPeer(
+            peer: identity.peerID,
+            assessment: invited,
+            address: SocketAddress(host: "203.0.113.8", port: 1),
+            admission: 0
+        ),
+    ])
+    #expect(assigned[identity.peerID]?.roles.contains(.routingSlot) == true)
+    #expect(assigned[identity.peerID]?.roles.contains(.peerExchange) == true)
 }
 
 @Test func diversityCapsAndTiersGateHighLeverageRoles() throws {
@@ -163,7 +179,10 @@ import Testing
         Issue.record("basic quota allowed the send")
         return
     }
-    #expect(String(describing: error).contains("bandwidth quota"))
+    let description = String(describing: error)
+    #expect(description.contains("bandwidth quota"))
+    #expect(description.contains("connect"))
+    #expect(description.contains(alice.publicIdentity.peerID.hex))
 
     await trust.seed(
         alice.publicIdentity,

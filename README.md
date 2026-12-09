@@ -23,11 +23,11 @@ From the other device, using the printed PeerID:
 swift run p2p-demo dial --peer <64-hex> --relay-host <relay-host> --relay-port 4433 --message hello --identity-file .trellis-identity
 ```
 
-The nodes race a direct QUIC path (Bonjour on the local network, peer-to-peer Wi-Fi, a mapped or reflexive UDP port) with the relay. `listen` registers with the relay when one is configured, so the node can be dialed before it dials anyone. The relay stays end to end encrypted, exchanges a signed address record, and the session keeps trying to move to a direct path. A reflexive address is advertised only when repeated observations agree. Hole punching uses a shared token carried on the sealed control channel. The relay's reflector listens on UDP 3478 and answers IPv4 and IPv6. `p2p-demo simulate` runs that story in-process: a full-cone NAT upgrades, a symmetric NAT stays on the relay, and the relay does not see the plaintext. Pass `--service-type` when an app advertises a Bonjour type other than `_trellis._udp`, and list that same string in `NSBonjourServices`.
+The nodes race a direct QUIC path (Bonjour on the local network, peer-to-peer Wi-Fi, a mapped or reflexive UDP port) with the relay. `listen` registers with the relay when one is configured, so the node can be dialed before it dials anyone. The relay stays end to end encrypted, exchanges a signed address record, and the session keeps trying to move to a direct path. A reflexive address is advertised only when repeated observations agree. Hole punching uses a shared token carried on the sealed control channel. The relay's reflector listens on UDP 3478 and answers IPv4 and IPv6. `p2p-demo simulate` runs that story in-process: a full-cone NAT upgrades, a symmetric NAT stays on the relay, and the relay does not see the plaintext. The demo browses and advertises on the local network unless you pass `--no-local-network`. Pass `--service-type` when an app advertises a Bonjour type other than `_trellis._udp`, and list that same string in `NSBonjourServices`.
 
 ## Package
 
-App targets depend on the `SwiftTrellis` product and import `P2PNode`. `P2PCloudKit` is an optional second product. `P2PCore`, `P2PCrypto`, `P2PTransport`, `P2PTraversal`, and `P2PDiscovery` are the layers under `P2PNode`. App code uses `NodeIdentityFactory`, `SystemConnector`, and `P2PNode`.
+App targets depend on the `SwiftTrellis` product and import `P2PNode`. That import includes identity, trust, discovery, and the node. It does not include the QUIC link types, the NAT lab, or the relay server. `P2PCloudKit` is an optional trust policy. `P2PLab`, `P2PRelayServer`, and `TrellisTesting` are separate products. App code uses `NodeIdentityFactory`, `SystemConnector`, and `P2PNode`.
 
 ```swift
 .product(name: "SwiftTrellis", package: "SwiftTrellis")
@@ -46,38 +46,50 @@ struct Chat: Codable, Sendable {
     var text: String
 }
 
-let identity = try await NodeIdentityFactory.loadOrCreate(keychain: SystemKeychain())
+let identity = try await NodeIdentityFactory.loadOrCreate(
+    keychain: SystemKeychain(service: "com.example.chat.identity")
+)
 let connector = SystemConnector(
     identity: identity,
     relay: SocketAddress(host: "203.0.113.10", port: 4433),
-    port: 9443,
-    serviceType: .trellis
+    port: 0,
+    serviceType: .trellis,
+    browseLocalNetwork: true,
+    advertiseLocalNetwork: true
 )
 let node = P2PNode(identity: identity, connector: connector)
 await node.register(protocolID: "app.chat", as: Chat.self) { _, chat in
     print(chat.text)
 }
+await node.registerRequest(protocolID: "app.chat.echo") { _, body in
+    body
+}
 try await node.listen()
 
-// A configured relay is enough. Discovery is not required.
+// A configured relay is enough. Local-network discovery is opt-in.
 let remote = try PeerID(hex: "<64-hex>")
-let session = try await node.dial(remote)
-try await session.send(Chat(text: "hello"), protocolID: "app.chat")
+let session = try await node.dial(remote, maintainConnection: true)
+try await session.send(Chat(text: "hello"), protocolID: "app.chat", encoder: JSONEncoder())
+await node.disconnect(remote)
 
-for await event in await node.events {
+for await event in await node.subscribe() {
     if case .discovered(let peer) = event {
         _ = try? await node.dial(peer)
     }
 }
 ```
 
-`events` has one consumer and keeps the newest 64. Call `subscribe()` for another reader. The loop ends at `shutdown()`. Forward background and wake with `handle(_:)`. After `connected`, use `session(for:)`, `connectedPeers()`, and `peerIdentity(_:)`.
+`subscribe()` is the event stream. Each caller gets its own buffer of the newest 64 events, and the stream finishes at `shutdown()`. On macOS, `SystemConnector` observes sleep and wake. Call `handle(_:)` for background and foreground, or when the app has its own sleep signal. After `connected`, use `session(for:)`, `connectedPeers()`, `peerIdentity(_:)`, `diagnostics(for:)`, and `transportStatus()`. `disconnect` hangs up without redialing. `maintainConnection` is what schedules the reconnect and emits `.reconnecting`.
 
-`register` is the control channel and accepts Codable values or raw `Data`. `registerStream` and `session.openStream` carry a protocol on its own stream. `session.request` needs that stream handler to write one `CorrelatedMessage` back.
+A handshake that fails, including trust rejection, is `.handshakeFailed`. Pass `admission` to `P2PNode` when the app must accept a peer before the session is usable. Candidates and peer exchange are published only after admission. The default trust, `AllowAuthenticatedPeers`, is connect-only. `InviteOnlyPolicy`, a confirmed `TrustOnFirstUsePolicy`, and CloudKit records are the introduced peers that can hold routing slots. `TrustAssessment.unrestricted` is the explicit opt-out of those caps.
 
-The app's `Info.plist` needs `NSLocalNetworkUsageDescription` and an `NSBonjourServices` entry for the service type passed to `SystemConnector` (`_trellis._udp` for `.trellis`). Pass `wifiAwareService` with a name present in the app's Wi-Fi Aware services (`WAPublishableService.allServices` and `WASubscribableService.allServices`); any other name stays inactive, as does macOS. Pass `relays` for a backup after the primary. With `reflect` left nil, reflexive probes use the relay host on UDP 3478.
+`register` is the control channel and accepts Codable values or raw `Data`. Payloads larger than `ResourceLimits.maxControlBytes` are rejected with the protocol id in the error; use `openStream` for those. `send` takes the app's `JSONEncoder`. `registerRequest` answers `session.request`. A protocol id or datagram with no handler emits `.unhandled`.
 
-CloudKit trust is optional. Add the `P2PCloudKit` product and import it. Register this device, then use this initializer in place of the `P2PNode` line above. The default trust, with no CloudKit product, is `AllowAuthenticatedPeers`.
+Share `ContactCard.text()` instead of a bare PeerID. `issueContact` signs this node's card. `dial(_:)` and `ingestContact` verify it, remember the display name, and install a live address record. `SystemKeychain` takes the app's service name and an optional keychain access group.
+
+Local network browse and advertise default to off. Turn both on only when the app wants Bonjour, and add `NSLocalNetworkUsageDescription` plus an `NSBonjourServices` entry for the service type (`_trellis._udp` for `.trellis`). Pass `wifiAwareService` with a name present in the app's Wi-Fi Aware services (`WAPublishableService.allServices` and `WASubscribableService.allServices`); any other name stays inactive, as does macOS. Pass `relays` for a backup after the primary. With `reflect` left nil, reflexive probes use the relay host on UDP 3478. `transportStatus().portMapping` is `.skipped` when a sandbox cannot map a port.
+
+CloudKit trust is optional. Add the `P2PCloudKit` product and import it. Register this device, then use this initializer in place of the `P2PNode` line above.
 
 ```swift
 import P2PCloudKit

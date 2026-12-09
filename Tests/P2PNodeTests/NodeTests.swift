@@ -1,6 +1,10 @@
 import Foundation
 import P2PNode
+import P2PRelayServer
+import P2PTransport
+import P2PTraversal
 import Testing
+import TrellisTesting
 
 @testable import P2PNode
 

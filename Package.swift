@@ -20,6 +20,12 @@ let package = Package(
         .library(name: "P2PNode", targets: ["P2PNode"]),
         // Optional. Not linked by SwiftTrellis. `import P2PCloudKit` and pass it as P2PNode's trust.
         .library(name: "P2PCloudKit", targets: ["P2PCloudKit"]),
+        // Relay process. Not linked by SwiftTrellis.
+        .library(name: "P2PRelayServer", targets: ["P2PRelayServer"]),
+        // NAT simulator and connectivity lab. Not linked by SwiftTrellis.
+        .library(name: "P2PLab", targets: ["P2PLab"]),
+        // In-process connector for tests. Not linked by SwiftTrellis.
+        .library(name: "TrellisTesting", targets: ["TrellisTesting"]),
         .executable(name: "p2p-relay", targets: ["P2PRelay"]),
         .executable(name: "p2p-demo", targets: ["P2PDemo"]),
         .executable(name: "TrellisApp", targets: ["TrellisApp"]),
@@ -33,8 +39,11 @@ let package = Package(
         .target(name: "P2PNode", dependencies: ["P2PCore", "P2PCrypto", "P2PTransport", "P2PTraversal", "P2PDiscovery"]),
         // Optional. P2PCore, P2PCrypto, P2PNode, and the relay do not depend on it.
         .target(name: "P2PCloudKit", dependencies: ["P2PCore", "P2PCrypto"]),
-        .executableTarget(name: "P2PRelay", dependencies: ["P2PCore", "P2PTransport", "P2PTraversal"]),
-        .executableTarget(name: "P2PDemo", dependencies: ["P2PNode"]),
+        .target(name: "P2PRelayServer", dependencies: ["P2PCore", "P2PCrypto", "P2PTraversal"]),
+        .target(name: "P2PLab", dependencies: ["P2PCore", "P2PCrypto", "P2PTransport", "P2PTraversal", "P2PRelayServer"]),
+        .target(name: "TrellisTesting", dependencies: ["P2PCore", "P2PTransport", "P2PNode"]),
+        .executableTarget(name: "P2PRelay", dependencies: ["P2PCore", "P2PTransport", "P2PTraversal", "P2PRelayServer"]),
+        .executableTarget(name: "P2PDemo", dependencies: ["P2PNode", "P2PLab"]),
         .executableTarget(
             name: "TrellisApp",
             dependencies: ["P2PNode"],
@@ -50,8 +59,8 @@ let package = Package(
         ),
         .testTarget(name: "P2PCryptoTests", dependencies: ["P2PCrypto"]),
         .testTarget(name: "P2PTransportTests", dependencies: ["P2PTransport", "P2PCrypto"]),
-        .testTarget(name: "P2PTraversalTests", dependencies: ["P2PTraversal", "P2PCrypto"]),
-        .testTarget(name: "P2PNodeTests", dependencies: ["P2PNode"]),
+        .testTarget(name: "P2PTraversalTests", dependencies: ["P2PTraversal", "P2PCrypto", "P2PLab", "P2PRelayServer"]),
+        .testTarget(name: "P2PNodeTests", dependencies: ["P2PNode", "P2PTransport", "P2PTraversal", "P2PRelayServer", "TrellisTesting"]),
         .testTarget(name: "P2PCloudKitTests", dependencies: ["P2PCloudKit"]),
     ]
 )

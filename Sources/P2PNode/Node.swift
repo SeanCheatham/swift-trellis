@@ -7,18 +7,30 @@ import P2PTraversal
 
 /// Connection and discovery events.
 ///
-/// `P2PNode.events` is a single stream and keeps the newest 64. A second reader gets nothing; use `subscribe()`.
-/// The stream finishes at `shutdown`. Inbound handshake failures are logged and are not events.
-/// A protocol id with no handler is ignored. `messageDropped` is a failed Codable decode, and the string is that protocol id.
+/// Every reader uses `subscribe()`. Each subscription keeps the newest 64 events and finishes at `shutdown`.
+/// `messageDropped` is a failed Codable decode, and the string is that protocol id.
+/// `unhandled` is a protocol id, or `"datagram"`, with no handler.
 public enum NodeEvent: Sendable, Equatable {
     case listening(UInt16)
     /// A PeerID the connector found. This is not a connection.
     case discovered(PeerID)
+    /// Handshake succeeded and the admission handler has not answered yet.
+    case admissionRequested(PeerID)
     case connected(PeerID, PathKind)
     case pathChanged(PeerID, PathKind)
-    case disconnected(PeerID, String)
+    /// A direct-path attempt failed. `diagnostics(for:)` keeps the candidate.
+    case pathUpgradeFailed(PeerID)
+    case disconnected(PeerID, SessionEnd)
+    /// Automatic reconnect for a peer passed to `maintainConnection`. The integer is the attempt, starting at 1.
+    case reconnecting(PeerID, Int)
+    /// Handshake or admission failed. The peer is nil when the identity was never read.
+    case handshakeFailed(PeerID?, P2PError)
+    case relayAvailable(SocketAddress)
+    case relayUnavailable(P2PError)
     /// A Codable `register` handler failed to decode. The string is the protocol id.
     case messageDropped(PeerID, String)
+    /// No handler is registered for this protocol id. `"datagram"` means a datagram arrived with no datagram handler.
+    case unhandled(PeerID, String)
     case lifecycle(LifecycleSignal)
 }
 
@@ -98,6 +110,7 @@ public actor PeerSession {
     private var lastActivity = ContinuousClock.now
     private var generation = 0
     private var bandwidthQuota = Int.max
+    private var quotaLabel = "connect"
     private var bytesSent = 0
     private var windowStart = ContinuousClock.now
     private var sendsOnGeneration: [Int: Int] = [:]
@@ -129,8 +142,14 @@ public actor PeerSession {
     }
 
     /// JSON on the control channel. The peer's Codable `register` handler for `protocolID` receives it.
-    public func send<Message: Codable & Sendable>(_ message: Message, protocolID: String) async throws {
-        try await transmit(try JSONEncoder().encode(message), protocolID: protocolID, metered: true)
+    /// Pass the app's `JSONEncoder` when the default strategies are wrong. Bodies larger than
+    /// `ResourceLimits.maxControlBytes` throw `P2PError.resourceLimit` naming `protocolID`.
+    public func send<Message: Codable & Sendable>(
+        _ message: Message,
+        protocolID: String,
+        encoder: JSONEncoder = JSONEncoder()
+    ) async throws {
+        try await transmit(try encoder.encode(message), protocolID: protocolID, metered: true)
     }
 
     /// Raw bytes on the control channel. Pair this with the `Data` overload of `register`.
@@ -240,6 +259,9 @@ public actor PeerSession {
     }
 
     private func transmitOnce(_ body: Data, protocolID: String, metered: Bool) async throws {
+        if metered, body.count > limits.maxControlBytes {
+            throw P2PError.resourceLimit("control message \(protocolID) exceeds \(limits.maxControlBytes) bytes")
+        }
         let frame = try ProtocolFrame.encode(protocolID: protocolID, body: body)
         if metered, bandwidthQuota != Int.max {
             let now = ContinuousClock.now
@@ -248,7 +270,7 @@ public actor PeerSession {
                 windowStart = now
             }
             guard frame.count <= bandwidthQuota, bytesSent <= bandwidthQuota - frame.count else {
-                throw P2PError.resourceLimit("bandwidth quota")
+                throw P2PError.resourceLimit("bandwidth quota for \(peer.hex) (\(quotaLabel))")
             }
             bytesSent += frame.count
         }
@@ -276,8 +298,9 @@ public actor PeerSession {
         }
     }
 
-    func setBandwidthQuota(_ quota: Int) {
+    func setBandwidthQuota(_ quota: Int, label: String) {
         bandwidthQuota = max(quota, 0)
+        quotaLabel = label
         bytesSent = 0
         windowStart = .now
     }
@@ -333,7 +356,8 @@ public actor PeerSession {
 
     var isClosed: Bool { closedSession }
 
-    func remoteAddress() async -> SocketAddress? {
+    /// Address the transport is using, when it has one. Relay circuits often have none.
+    public func remoteAddress() async -> SocketAddress? {
         await link.remoteAddress()
     }
 
@@ -386,14 +410,14 @@ public actor PeerSession {
 /// App entry point.
 ///
 /// Build a `NodeIdentity` with `NodeIdentityFactory`, pass a `SystemConnector`, then `listen` or `dial`.
-/// Trust defaults to `AllowAuthenticatedPeers`. Pass `trust` for `InviteOnlyPolicy`, `TrustOnFirstUsePolicy`, or a `P2PCloudKit` policy.
+/// Trust defaults to `AllowAuthenticatedPeers`, which is authenticated connectivity without peer exchange.
+/// Pass `trust` for `InviteOnlyPolicy`, `TrustOnFirstUsePolicy`, or a `P2PCloudKit` policy.
+/// Pass `admission` to ask the user before a session is adopted. Read events from `subscribe()`.
 public actor P2PNode {
     public let identity: any NodeIdentity
-    /// Single-consumer stream of `NodeEvent`, keeping the newest 64. Another loop needs `subscribe()`.
-    public let events: AsyncStream<NodeEvent>
-    private let eventsContinuation: AsyncStream<NodeEvent>.Continuation
     private let connector: any NodeConnector
     private let trust: any IdentityTrustPolicy
+    private let admission: any PeerAdmission
     private let limits: ResourceLimits
     private let policy: HandshakePolicy
     private let peering: PeeringPolicy
@@ -418,7 +442,13 @@ public actor P2PNode {
     private var reconnectTasks: [PeerID: Task<Void, Never>] = [:]
     private var reconnectAttempts: [PeerID: Int] = [:]
     private var reconnectable: Set<PeerID> = []
+    private var maintained: Set<PeerID> = []
+    private var dialGeneration: [PeerID: Int] = [:]
     private var outboundPeers: Set<PeerID> = []
+    private var names: [PeerID: String] = [:]
+    private var failedCandidates: [PeerID: Candidate] = [:]
+    private var datagramGeneration: [PeerID: Int] = [:]
+    private var datagramNoted: Set<PeerID> = []
     private var records: [PeerID: SignedAddressRecord] = [:]
     private var addressSequence: UInt64 = 0
     private var publishedRecord: SignedAddressRecord?
@@ -436,6 +466,7 @@ public actor P2PNode {
         identity: any NodeIdentity,
         connector: any NodeConnector,
         trust: any IdentityTrustPolicy = AllowAuthenticatedPeers(),
+        admission: any PeerAdmission = AdmitAuthenticatedPeers(),
         limits: ResourceLimits = .default,
         policy: HandshakePolicy = HandshakePolicy(),
         peering: PeeringPolicy = .default
@@ -443,12 +474,10 @@ public actor P2PNode {
         self.identity = identity
         self.connector = connector
         self.trust = trust
+        self.admission = admission
         self.limits = limits
         self.policy = policy
         self.peering = peering
-        let pair = AsyncStream.makeStream(of: NodeEvent.self, bufferingPolicy: .bufferingNewest(64))
-        self.events = pair.stream
-        self.eventsContinuation = pair.continuation
     }
 
     private func startWatchers() {
@@ -456,6 +485,8 @@ public actor P2PNode {
         auxiliaryTasks = [
             Task { await self.watchDiscovery() },
             Task { await self.watchInitiated() },
+            Task { await self.watchRelay() },
+            Task { await self.watchLifecycle() },
         ]
     }
 
@@ -464,7 +495,7 @@ public actor P2PNode {
     /// True after `willBackground` or `willSleep`, until foreground or wake.
     public var isSuspended: Bool { suspended }
 
-    /// A further event stream with its own 64-event buffer. `shutdown` finishes it.
+    /// Event stream with its own 64-event buffer. `shutdown` finishes it.
     public func subscribe() -> AsyncStream<NodeEvent> {
         let id = UUID()
         let pair = AsyncStream.makeStream(of: NodeEvent.self, bufferingPolicy: .bufferingNewest(64))
@@ -516,9 +547,94 @@ public actor P2PNode {
     /// Dials `peer`, or returns the session that already exists.
     /// Direct candidates and a configured relay are raced, so a relay is enough without discovery.
     /// Throws `P2PError.relayUnavailable` when neither is available, and `P2PError.resourceLimit` at `ResourceLimits.maxConnections`.
-    public func dial(_ peer: PeerID) async throws -> PeerSession {
+    /// The session is not redialed after it drops unless `maintainConnection` is true.
+    public func dial(_ peer: PeerID, maintainConnection: Bool = false) async throws -> PeerSession {
+        if maintainConnection { maintained.insert(peer) }
+        return try await dial(peer, generation: dialGeneration[peer] ?? 0)
+    }
+
+    /// Verifies `card`, stores its name and address record, and dials that peer.
+    /// A relay hint becomes the connector's primary relay.
+    public func dial(_ card: ContactCard, maintainConnection: Bool = false) async throws -> PeerSession {
+        guard ingestContact(card) else {
+            throw P2PError.authenticationFailed("contact card was rejected")
+        }
+        if let relay = card.relay {
+            await connector.preferRelay(relay)
+        }
+        return try await dial(card.identity.peerID, maintainConnection: maintainConnection)
+    }
+
+    /// Keeps redialing `peer` after the session drops. Emits `.reconnecting` before each attempt.
+    public func maintainConnection(to peer: PeerID) {
+        maintained.insert(peer)
+        guard sessions[peer] == nil else { return }
+        reconnectable.insert(peer)
+        scheduleReconnect(peer)
+    }
+
+    /// Hangs up `peer` and cancels an in-flight dial. The address record stays available for a later `dial`.
+    public func disconnect(_ peer: PeerID) async {
+        maintained.remove(peer)
+        outboundPeers.remove(peer)
+        reconnectable.remove(peer)
+        reconnectTasks[peer]?.cancel()
+        reconnectTasks[peer] = nil
+        reconnectAttempts[peer] = nil
+        dialGeneration[peer, default: 0] += 1
+        let session = sessions[peer]
+        await session?.close()
+        await drop(peer, end: .closed, allowReconnect: false)
+    }
+
+    /// Stores a verified contact's display name and any usable address record.
+    /// Returns false when the signature does not match.
+    @discardableResult
+    public func ingestContact(_ card: ContactCard) -> Bool {
+        guard card.verify() else { return false }
+        if let name = card.displayName {
+            names[card.identity.peerID] = name
+        }
+        if let record = card.addressRecord, record.verify() {
+            _ = install(record)
+        }
+        return true
+    }
+
+    /// Display name from the last accepted contact card, if the app stored one.
+    public func displayName(for peer: PeerID) -> String? { names[peer] }
+
+    /// Signed card for this node. `relay` is a hint for the recipient and is not discovered automatically.
+    public func issueContact(displayName: String? = nil, relay: SocketAddress? = nil) async throws -> ContactCard {
+        let record = try await currentAddressRecord()
+        return try ContactCard.sign(
+            identity: identity,
+            displayName: displayName,
+            relay: relay,
+            addressRecord: record
+        )
+    }
+
+    /// Path, remote address, last failed direct candidate, and reconnect attempt for `peer`.
+    public func diagnostics(for peer: PeerID) async -> PeerDiagnostics {
+        let session = sessions[peer]
+        return PeerDiagnostics(
+            path: await session?.path,
+            remoteAddress: await session?.remoteAddress(),
+            lastFailedCandidate: failedCandidates[peer],
+            reconnectAttempt: reconnectAttempts[peer] ?? 0
+        )
+    }
+
+    /// Port mapping, relay circuit, and local candidates. This may probe the reflector.
+    public func transportStatus() async -> TransportStatus {
+        await connector.transportStatus()
+    }
+
+    private func dial(_ peer: PeerID, generation: Int) async throws -> PeerSession {
         startWatchers()
         if let existing = sessions[peer] { return existing }
+        guard (dialGeneration[peer] ?? 0) == generation else { throw P2PError.cancelled }
         guard sessions.count < limits.maxConnections else {
             throw P2PError.resourceLimit("connection limit \(limits.maxConnections)")
         }
@@ -526,6 +642,10 @@ public actor P2PNode {
         beginEstablish(peer)
         var candidates = mergedCandidates(peer)
         candidates.append(contentsOf: await connector.candidates(for: peer))
+        guard (dialGeneration[peer] ?? 0) == generation else {
+            await endEstablish(peer)
+            throw P2PError.cancelled
+        }
         candidates.sort { $0.priority > $1.priority }
         let direct = candidates.filter { $0.path != .relay }
         let allowRelay = candidates.contains { $0.path == .relay }
@@ -534,10 +654,25 @@ public actor P2PNode {
             selected = try await selectLink(peer, direct: direct, allowRelay: allowRelay)
         } catch {
             await endEstablish(peer)
-            throw error
+            try await failDial(peer, generation: generation, error: error)
         }
         do {
+            guard (dialGeneration[peer] ?? 0) == generation else {
+                await selected.link.close()
+                await endEstablish(peer)
+                throw P2PError.cancelled
+            }
             let (session, assessment, remote) = try await establish(selected.link, role: .initiator, expected: peer)
+            guard (dialGeneration[peer] ?? 0) == generation else {
+                await session.close()
+                await endEstablish(peer)
+                throw P2PError.cancelled
+            }
+            guard await admit(remote) else {
+                await session.close()
+                await endEstablish(peer)
+                throw P2PError.trustRejected(remote.peerID)
+            }
             let adopted = await adopt(session, assessment: assessment, identity: remote, address: selected.address, role: .initiator)
             if await adopted.path == .relay {
                 await watchUpgrade(adopted)
@@ -549,8 +684,32 @@ public actor P2PNode {
         } catch {
             await selected.link.close()
             await endEstablish(peer)
-            throw error
+            try await failDial(peer, generation: generation, error: error)
         }
+    }
+
+    private func failDial(_ peer: PeerID, generation: Int, error: Error) async throws -> Never {
+        let ended = sessionEnd(error)
+        if (dialGeneration[peer] ?? 0) == generation {
+            if case .error(let failure) = ended, failure != .cancelled {
+                emit(.handshakeFailed(peer, failure))
+            }
+            if maintained.contains(peer) {
+                reconnectable.insert(peer)
+                scheduleReconnect(peer)
+            }
+        }
+        throw ended.thrown
+    }
+
+    private func admit(_ identity: PeerPublicIdentity) async -> Bool {
+        emit(.admissionRequested(identity.peerID))
+        if await admission.decide(identity) == .accept {
+            await trust.didAdmit(identity)
+            return true
+        }
+        await trust.didReject(identity)
+        return false
     }
 
     /// Installs a signed address record. Returns false when the signature, expiry, or sequence is rejected.
@@ -663,8 +822,8 @@ public actor P2PNode {
     }
 
     /// Handler for streams opened with `openStream` or `request`. The frame that names `protocolID` is already consumed.
-    /// `request` then sends one `CorrelatedMessage`. Write one `CorrelatedMessage` with the same id back.
-    /// An inbound stream with no handler is closed, and no event is emitted.
+    /// `request` then sends one `CorrelatedMessage`. Write one `CorrelatedMessage` with the same id back, or use `registerRequest`.
+    /// An inbound stream with no handler emits `.unhandled` and is closed.
     public func registerStream(
         protocolID: String,
         _ handler: @escaping @Sendable (PeerID, any MessageChannel) async -> Void
@@ -672,8 +831,28 @@ public actor P2PNode {
         streamHandlers[protocolID] = handler
     }
 
+    /// Answers `PeerSession.request`. The handler returns the reply body. The correlation id stays inside the node.
+    /// A later `registerStream` or `registerRequest` for the same id replaces this handler.
+    public func registerRequest(
+        protocolID: String,
+        _ handler: @escaping @Sendable (PeerID, Data) async throws -> Data
+    ) {
+        registerStream(protocolID: protocolID) { peer, channel in
+            do {
+                let request = try CorrelatedMessage.decode(try await channel.receive())
+                let reply = try await handler(peer, request.body)
+                try await channel.send(CorrelatedMessage(id: request.id, body: reply).encode())
+            } catch {
+                await channel.close()
+                return
+            }
+            await channel.close()
+        }
+    }
+
     /// Receives datagrams for current and later sessions. A later call replaces the handler.
-    /// Datagrams are discarded until this is set. Do not also call `PeerSession.receiveDatagram`.
+    /// A datagram with no handler emits `.unhandled` with protocol id `"datagram"`.
+    /// Do not also call `PeerSession.receiveDatagram`.
     public func registerDatagram(_ handler: @escaping @Sendable (PeerID, Data) async -> Void) {
         datagramHandler = handler
         for session in sessions.values {
@@ -683,27 +862,12 @@ public actor P2PNode {
 
     /// Forwards background, foreground, sleep, and wake to the connector.
     /// Background and sleep pause path upgrades and reconnects. Foreground and wake resume them.
+    /// On macOS, `SystemConnector` also forwards host sleep and wake without this call.
     public func handle(_ signal: LifecycleSignal) async {
-        suspended = signal == .willBackground || signal == .willSleep
-        emit(.lifecycle(signal))
-        await connector.handle(signal)
-        if !suspended {
-            for session in sessions.values {
-                await watchUpgrade(session)
-            }
-            for peer in reconnectable where sessions[peer] == nil {
-                scheduleReconnect(peer)
-            }
-        } else {
-            for task in reconnectTasks.values { task.cancel() }
-            for task in upgradeTasks.values { task.cancel() }
-            for task in punchTasks.values { task.cancel() }
-            upgradeTasks.removeAll()
-            punchTasks.removeAll()
-        }
+        await applyLifecycle(signal, notifyConnector: true)
     }
 
-    /// Stops listening, closes every session, and finishes `events` and each `subscribe()` stream.
+    /// Stops listening, closes every session, and finishes each `subscribe()` stream.
     public func shutdown() async {
         listening = false
         await listener?.stop()
@@ -724,7 +888,6 @@ public actor P2PNode {
         }
         sessions.removeAll()
         await connector.shutdown()
-        eventsContinuation.finish()
         for subscriber in subscribers.values { subscriber.finish() }
         subscribers.removeAll()
     }
@@ -734,9 +897,30 @@ public actor P2PNode {
     }
 
     private func emit(_ event: NodeEvent) {
-        eventsContinuation.yield(event)
         for subscriber in subscribers.values {
             subscriber.yield(event)
+        }
+    }
+
+    private func applyLifecycle(_ signal: LifecycleSignal, notifyConnector: Bool) async {
+        suspended = signal == .willBackground || signal == .willSleep
+        emit(.lifecycle(signal))
+        if notifyConnector {
+            await connector.handle(signal)
+        }
+        if !suspended {
+            for session in sessions.values {
+                await watchUpgrade(session)
+            }
+            for peer in reconnectable where sessions[peer] == nil {
+                scheduleReconnect(peer)
+            }
+        } else {
+            for task in reconnectTasks.values { task.cancel() }
+            for task in upgradeTasks.values { task.cancel() }
+            for task in punchTasks.values { task.cancel() }
+            upgradeTasks.removeAll()
+            punchTasks.removeAll()
         }
     }
 
@@ -760,6 +944,23 @@ public actor P2PNode {
         }
     }
 
+    private func watchRelay() async {
+        for await state in await connector.relayAvailability() {
+            switch state {
+            case .available(let address):
+                emit(.relayAvailable(address))
+            case .unavailable(let error):
+                emit(.relayUnavailable(error))
+            }
+        }
+    }
+
+    private func watchLifecycle() async {
+        for await signal in await connector.lifecycle() {
+            await applyLifecycle(signal, notifyConnector: false)
+        }
+    }
+
     private func accept(_ link: any MultiplexedLink, role: DirectionRole = .responder) async {
         let atLimit = sessions.count >= limits.maxConnections
         inboundHandshakes += 1
@@ -770,15 +971,27 @@ public actor P2PNode {
             if atLimit, sessions[peer] == nil {
                 await session.close()
                 await endEstablish(peer)
-            } else {
+            } else if await admit(remote) {
                 _ = await adopt(session, assessment: assessment, identity: remote, address: nil, role: role)
                 await endEstablish(peer)
                 if await session.path == .relay {
                     await watchUpgrade(session)
                 }
+            } else {
+                await session.close()
+                await endEstablish(peer)
+                emit(.handshakeFailed(peer, .trustRejected(peer)))
             }
         } catch {
-            TrellisLog.node.error("handshake failed: \(String(describing: error), privacy: .public)")
+            let failure = sessionEnd(error)
+            let reported: P2PError
+            if case .error(let p2p) = failure {
+                reported = p2p
+            } else {
+                reported = .connectionClosed
+            }
+            TrellisLog.node.error("handshake failed: \(reported.description, privacy: .public)")
+            emit(.handshakeFailed(peerFrom(reported), reported))
             await link.close()
         }
         inboundHandshakes = max(0, inboundHandshakes - 1)
@@ -880,7 +1093,7 @@ public actor P2PNode {
         }
         startReader(session)
         startStreamPump(session)
-        if datagramHandler != nil { startDatagramPump(session) }
+        startDatagramPump(session)
         await watchIdle(session)
         Task {
             await self.publishCandidates(to: session)
@@ -910,9 +1123,16 @@ public actor P2PNode {
 
     private func applyQuotas() async {
         for (peer, session) in sessions {
+            let roles = assignments[peer]?.roles ?? .connect
             let quota = assignments[peer]?.bandwidthQuota ?? peering.basicBandwidthQuota
-            await session.setBandwidthQuota(quota)
+            await session.setBandwidthQuota(quota, label: Self.quotaLabel(for: roles))
         }
+    }
+
+    private static func quotaLabel(for roles: PeerRoles) -> String {
+        if roles.contains(.elevatedBandwidth) { return "elevated" }
+        if roles.contains(.routingSlot) { return "routing" }
+        return "connect"
     }
 
     private func startReader(_ session: PeerSession) {
@@ -925,7 +1145,7 @@ public actor P2PNode {
                 } catch is CancellationError {
                     return
                 } catch {
-                    await self.dropIfCurrent(peer, session: session, reason: String(describing: error))
+                    await self.dropIfCurrent(peer, session: session, end: sessionEnd(error))
                     return
                 }
             }
@@ -941,6 +1161,7 @@ public actor P2PNode {
                     if let handler = self.streamHandlers[opened.protocolID] {
                         Task { await handler(peer, opened.channel) }
                     } else {
+                        await self.emit(.unhandled(peer, opened.protocolID))
                         await opened.channel.close()
                     }
                 } catch is CancellationError {
@@ -956,20 +1177,35 @@ public actor P2PNode {
     private func startDatagramPump(_ session: PeerSession) {
         Task {
             let peer = await session.peer
+            let token = self.claimDatagram(peer)
             while !Task.isCancelled {
+                guard self.datagramGeneration[peer] == token else { return }
                 do {
                     let payload = try await session.receiveDatagram()
+                    guard self.datagramGeneration[peer] == token else { return }
                     if let handler = self.datagramHandler {
                         await handler(peer, payload)
+                    } else if self.noteDatagram(peer) {
+                        self.emit(.unhandled(peer, "datagram"))
                     }
                 } catch is CancellationError {
                     return
                 } catch {
-                    guard await self.sessions[peer] === session, await !session.isClosed else { return }
+                    guard self.sessions[peer] === session, await !session.isClosed else { return }
                     return
                 }
             }
         }
+    }
+
+    private func claimDatagram(_ peer: PeerID) -> Int {
+        let next = (datagramGeneration[peer] ?? 0) + 1
+        datagramGeneration[peer] = next
+        return next
+    }
+
+    private func noteDatagram(_ peer: PeerID) -> Bool {
+        datagramNoted.insert(peer).inserted
     }
 
     private func deliver(_ peer: PeerID, _ frame: (protocolID: String, body: Data)) async {
@@ -990,6 +1226,8 @@ public actor P2PNode {
         }
         if let handler = handlers[frame.protocolID] {
             await handler(peer, frame.body)
+        } else {
+            emit(.unhandled(peer, frame.protocolID))
         }
     }
 
@@ -1085,7 +1323,7 @@ public actor P2PNode {
                 do {
                     try await current.transmit(Data(), protocolID: TrellisProtocol.keepalive, metered: false)
                 } catch {
-                    await self.dropIfCurrent(peer, session: session, reason: String(describing: error))
+                    await self.dropIfCurrent(peer, session: session, end: sessionEnd(error))
                     return
                 }
             }
@@ -1125,8 +1363,12 @@ public actor P2PNode {
         for candidate in candidates where candidate.path != .relay {
             guard let link = try? await withTimeout(limits.directAttempt, {
                 try await self.connector.connect(peer: peer, candidate: candidate)
-            }) else { continue }
+            }) else {
+                noteFailure(peer, candidate)
+                continue
+            }
             guard let (upgraded, _, _) = try? await establish(link, role: .initiator, expected: peer, timeout: limits.directAttempt) else {
+                noteFailure(peer, candidate)
                 await link.close()
                 continue
             }
@@ -1135,6 +1377,7 @@ public actor P2PNode {
                 return false
             }
             await session.replace(app: upgraded.takeApp(), link: link, path: await link.path().kind)
+            failedCandidates[peer] = nil
             if let address = candidate.address {
                 confirmed[peer, default: []].insert(address)
             }
@@ -1287,6 +1530,7 @@ public actor P2PNode {
                     }
                     return SelectedLink(link: link, address: candidate.address)
                 } catch {
+                    await self.noteFailure(peer, candidate)
                     last = error
                 }
             }
@@ -1294,10 +1538,17 @@ public actor P2PNode {
         }
     }
 
+    private func noteFailure(_ peer: PeerID, _ candidate: Candidate) {
+        let previous = failedCandidates[peer]
+        failedCandidates[peer] = candidate
+        if previous != candidate {
+            emit(.pathUpgradeFailed(peer))
+        }
+    }
+
     private func scheduleReconnect(_ peer: PeerID) {
-        guard !suspended, sessions[peer] == nil, reconnectable.contains(peer) else { return }
+        guard !suspended, sessions[peer] == nil, reconnectable.contains(peer), maintained.contains(peer) else { return }
         guard reconnectTasks[peer] == nil else { return }
-        guard recordIsLive(peer) || directory[peer] != nil else { return }
         reconnectTasks[peer] = Task {
             var attempt = 0
             while !Task.isCancelled, attempt < 5 {
@@ -1305,20 +1556,21 @@ public actor P2PNode {
                 try? await Task.sleep(for: .seconds(1 << shift))
                 attempt += 1
                 guard !Task.isCancelled else { return }
-                guard await self.sessions[peer] == nil, await self.reconnectable.contains(peer) else { break }
+                guard await self.sessions[peer] == nil, await self.reconnectable.contains(peer), await self.maintained.contains(peer) else { break }
+                await self.noteReconnect(peer, attempt: attempt)
                 if (try? await self.dial(peer)) != nil { break }
             }
             await self.finishReconnect(peer)
         }
     }
 
-    private func finishReconnect(_ peer: PeerID) {
-        reconnectTasks[peer] = nil
+    private func noteReconnect(_ peer: PeerID, attempt: Int) {
+        reconnectAttempts[peer] = attempt
+        emit(.reconnecting(peer, attempt))
     }
 
-    private func recordIsLive(_ peer: PeerID) -> Bool {
-        guard let record = records[peer] else { return false }
-        return record.expiresAt > UInt64(Date().timeIntervalSince1970)
+    private func finishReconnect(_ peer: PeerID) {
+        reconnectTasks[peer] = nil
     }
 
     private func beginEstablish(_ peer: PeerID) {
@@ -1328,7 +1580,7 @@ public actor P2PNode {
     private func endEstablish(_ peer: PeerID) async {
         establishing[peer] = max(0, (establishing[peer] ?? 1) - 1)
         guard establishing[peer] == 0, inboundHandshakes == 0, let session = quietDrops.removeValue(forKey: peer) else { return }
-        await dropIfCurrent(peer, session: session, reason: "connection closed")
+        await dropIfCurrent(peer, session: session, end: .error(.connectionClosed))
     }
 
     private func flushQuietDrops() async {
@@ -1336,35 +1588,60 @@ public actor P2PNode {
         let pending = quietDrops
         for (peer, session) in pending where establishing[peer, default: 0] == 0 {
             quietDrops[peer] = nil
-            await dropIfCurrent(peer, session: session, reason: "connection closed")
+            await dropIfCurrent(peer, session: session, end: .error(.connectionClosed))
         }
     }
 
-    private func dropIfCurrent(_ peer: PeerID, session: PeerSession, reason: String) async {
+    private func dropIfCurrent(_ peer: PeerID, session: PeerSession, end: SessionEnd) async {
         guard sessions[peer] === session else { return }
         if establishing[peer, default: 0] > 0 {
             quietDrops[peer] = session
             return
         }
-        await drop(peer, reason: reason)
+        await drop(peer, end: end, allowReconnect: true)
     }
 
-    private func drop(_ peer: PeerID, reason: String) async {
+    private func drop(_ peer: PeerID, end: SessionEnd, allowReconnect: Bool) async {
+        guard sessions[peer] != nil else { return }
         sessions[peer] = nil
         identities[peer] = nil
         assessments[peer] = nil
         addresses[peer] = nil
         admissionOrder[peer] = nil
+        datagramGeneration[peer] = nil
+        datagramNoted.remove(peer)
         idleTasks[peer]?.cancel()
         upgradeTasks[peer]?.cancel()
         punchTasks[peer]?.cancel()
         punchTasks[peer] = nil
         reassign()
         await applyQuotas()
-        emit(.disconnected(peer, reason))
-        if outboundPeers.contains(peer) || records[peer] != nil {
+        emit(.disconnected(peer, end))
+        if allowReconnect, maintained.contains(peer) {
             reconnectable.insert(peer)
             scheduleReconnect(peer)
+        }
+    }
+}
+
+private func sessionEnd(_ error: Error) -> SessionEnd {
+    if error is CancellationError { return .error(.cancelled) }
+    if let p2p = error as? P2PError { return .error(p2p) }
+    return .error(.connectionClosed)
+}
+
+private func peerFrom(_ error: P2PError) -> PeerID? {
+    if case .trustRejected(let peer) = error { return peer }
+    return nil
+}
+
+extension SessionEnd {
+    fileprivate var thrown: P2PError {
+        switch self {
+        case .closed:
+            return .connectionClosed
+        case .error(let error):
+            return error
         }
     }
 }

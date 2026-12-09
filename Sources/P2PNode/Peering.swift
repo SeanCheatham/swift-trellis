@@ -109,7 +109,12 @@ public struct PeeringPolicy: Sendable, Equatable {
                 ipv4Bits: ipv4PrefixBits,
                 ipv6Bits: ipv6PrefixBits
             )
-            let accountRoom = peer.assessment.accountID.map { (perAccount[$0] ?? 0) < maxSlotsPerAccount } ?? false
+            let accountRoom: Bool
+            if let account = peer.assessment.accountID {
+                accountRoom = (perAccount[account] ?? 0) < maxSlotsPerAccount
+            } else {
+                accountRoom = peer.assessment.introduced
+            }
             let prefixRoom = (perPrefix[prefix] ?? 0) < maxSlotsPerIPPrefix
             let tableRoom = slotsUsed < routingTableSlots
             if peer.assessment.tier >= .routing, accountRoom, prefixRoom, tableRoom {

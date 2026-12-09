@@ -71,13 +71,20 @@ final class DemoModel {
         guard node == nil else { return }
         do {
             let identity = try await NodeIdentityFactory.loadOrCreate(
-                keychain: SystemKeychain(),
+                keychain: SystemKeychain(service: "com.swift-trellis.app"),
                 preferSecureEnclave: true,
                 hybridP256: false
             )
             let relay = relayAddress()
             let service = try BonjourServiceType(parsing: serviceType)
-            let connector = SystemConnector(identity: identity, relay: relay, port: 9443, serviceType: service)
+            let connector = SystemConnector(
+                identity: identity,
+                relay: relay,
+                port: 0,
+                serviceType: service,
+                browseLocalNetwork: true,
+                advertiseLocalNetwork: true
+            )
             let node = P2PNode(identity: identity, connector: connector)
             await node.register(protocolID: "trellis.chat", as: ChatText.self) { _, chat in
                 Task { @MainActor in
@@ -88,16 +95,16 @@ final class DemoModel {
             self.node = node
             self.connector = connector
             local = identity.publicIdentity.peerID.hex
-            status = "Listening on 9443 (\(identity.backend.rawValue))"
+            status = "Starting (\(identity.backend.rawValue))"
+            let card = try await node.issueContact(displayName: "This Mac", relay: relay)
+            log += "contact \(card.text())\n"
             Task {
-                if let record = try? await node.currentAddressRecord() {
-                    await MainActor.run { self.log += "record \(record.text())\n" }
-                }
-            }
-            Task {
-                for await event in await node.events {
+                for await event in await node.subscribe() {
                     let line = Self.describe(event)
                     await MainActor.run {
+                        if case .listening(let port) = event {
+                            self.status = "Listening on \(port) (\(identity.backend.rawValue))"
+                        }
                         if case .discovered(let peer) = event {
                             let hex = peer.hex
                             if !self.discovered.contains(hex) { self.discovered.append(hex) }
@@ -146,10 +153,24 @@ final class DemoModel {
             return "connected \(peer.hex) \(path.rawValue)"
         case .pathChanged(let peer, let path):
             return "path \(peer.hex) \(path.rawValue)"
-        case .disconnected(let peer, let reason):
-            return "disconnected \(peer.hex) \(reason)"
+        case .disconnected(let peer, let end):
+            return "disconnected \(peer.hex) \(end)"
+        case .reconnecting(let peer, let attempt):
+            return "reconnecting \(peer.hex) \(attempt)"
+        case .handshakeFailed(let peer, let error):
+            return "handshake failed \(peer?.hex ?? "-") \(error)"
+        case .relayAvailable(let address):
+            return "relay \(address)"
+        case .relayUnavailable(let error):
+            return "relay unavailable \(error)"
+        case .admissionRequested(let peer):
+            return "admission \(peer.hex)"
+        case .pathUpgradeFailed(let peer):
+            return "upgrade failed \(peer.hex)"
         case .messageDropped(let peer, let protocolID):
             return "dropped \(peer.hex) \(protocolID)"
+        case .unhandled(let peer, let protocolID):
+            return "unhandled \(peer.hex) \(protocolID)"
         case .lifecycle(let signal):
             return "lifecycle \(signal)"
         }

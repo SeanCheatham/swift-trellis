@@ -161,7 +161,8 @@ public actor CloudKitIdentityPolicy: IdentityTrustPolicy {
             accountID: entry.accountID,
             bornAt: entry.creationDate,
             activeEpochs: epochs,
-            enforceFairness: true
+            enforceFairness: true,
+            introduced: true
         )
     }
 
