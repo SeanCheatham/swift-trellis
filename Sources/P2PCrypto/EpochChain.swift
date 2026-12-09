@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import P2PCore
-import P2PCrypto
 
 /// One step of a hash chain signed by the peer's ML-DSA-65 key.
 ///
@@ -109,5 +108,64 @@ public actor LocalEpochChain {
         let next = try EpochChain.proof(identity: identity, epochIndex: index, previous: tip)
         tip = next
         return next
+    }
+}
+
+/// Birth age plus a run of consecutive epoch proofs. Either one alone stays at `basic`,
+/// so a dormant pre-farmed account and a brand-new but chatty account both miss the high-leverage roles.
+///
+/// The streak does not require CloudKit. A policy can call `EpochChain.activeStreak` and return
+/// `TrustAssessment(tier: .routing, introduced: true)` on its own. CloudKit adds the account birth date.
+public struct TrustTierCriteria: Sendable, Equatable {
+    public var routingMinAge: Duration
+    public var routingMinEpochs: Int
+    public var elevatedMinAge: Duration
+    public var elevatedMinEpochs: Int
+    public var epochLength: Duration
+    /// A proof for the previous epoch is still accepted, so a boundary does not break the chain.
+    public var epochSkew: Int
+
+    public init(
+        routingMinAge: Duration = .seconds(7 * 24 * 60 * 60),
+        routingMinEpochs: Int = 4,
+        elevatedMinAge: Duration = .seconds(30 * 24 * 60 * 60),
+        elevatedMinEpochs: Int = 12,
+        epochLength: Duration = .seconds(24 * 60 * 60),
+        epochSkew: Int = 1
+    ) {
+        self.routingMinAge = routingMinAge
+        self.routingMinEpochs = routingMinEpochs
+        self.elevatedMinAge = elevatedMinAge
+        self.elevatedMinEpochs = elevatedMinEpochs
+        self.epochLength = epochLength
+        self.epochSkew = epochSkew
+    }
+
+    public static let `default` = TrustTierCriteria()
+
+    public func tier(bornAt: Date, now: Date, activeEpochs: Int) -> TrustTier {
+        let age = now.timeIntervalSince(bornAt)
+        if age >= EpochTime.seconds(elevatedMinAge), activeEpochs >= elevatedMinEpochs {
+            return .elevated
+        }
+        if age >= EpochTime.seconds(routingMinAge), activeEpochs >= routingMinEpochs {
+            return .routing
+        }
+        return .basic
+    }
+
+    public func epochIndex(at date: Date) -> UInt64 {
+        let length = EpochTime.seconds(epochLength)
+        guard length > 0 else { return 0 }
+        let elapsed = date.timeIntervalSince1970
+        guard elapsed > 0 else { return 0 }
+        return UInt64(elapsed / length)
+    }
+}
+
+enum EpochTime {
+    static func seconds(_ duration: Duration) -> TimeInterval {
+        let parts = duration.components
+        return TimeInterval(parts.seconds) + TimeInterval(parts.attoseconds) / 1e18
     }
 }

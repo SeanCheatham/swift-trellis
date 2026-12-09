@@ -143,55 +143,6 @@ public struct IdentityCacheTTL: Sendable, Equatable {
     }
 }
 
-/// Birth age plus a run of consecutive epoch proofs. Either one alone stays at `basic`,
-/// so a dormant pre-farmed account and a brand-new but chatty account both miss the high-leverage roles.
-public struct TrustTierCriteria: Sendable, Equatable {
-    public var routingMinAge: Duration
-    public var routingMinEpochs: Int
-    public var elevatedMinAge: Duration
-    public var elevatedMinEpochs: Int
-    public var epochLength: Duration
-    /// A proof for the previous epoch is still accepted, so a boundary does not break the chain.
-    public var epochSkew: Int
-
-    public init(
-        routingMinAge: Duration = .seconds(7 * 24 * 60 * 60),
-        routingMinEpochs: Int = 4,
-        elevatedMinAge: Duration = .seconds(30 * 24 * 60 * 60),
-        elevatedMinEpochs: Int = 12,
-        epochLength: Duration = .seconds(24 * 60 * 60),
-        epochSkew: Int = 1
-    ) {
-        self.routingMinAge = routingMinAge
-        self.routingMinEpochs = routingMinEpochs
-        self.elevatedMinAge = elevatedMinAge
-        self.elevatedMinEpochs = elevatedMinEpochs
-        self.epochLength = epochLength
-        self.epochSkew = epochSkew
-    }
-
-    public static let `default` = TrustTierCriteria()
-
-    public func tier(bornAt: Date, now: Date, activeEpochs: Int) -> TrustTier {
-        let age = now.timeIntervalSince(bornAt)
-        if age >= DurationSeconds.timeInterval(elevatedMinAge), activeEpochs >= elevatedMinEpochs {
-            return .elevated
-        }
-        if age >= DurationSeconds.timeInterval(routingMinAge), activeEpochs >= routingMinEpochs {
-            return .routing
-        }
-        return .basic
-    }
-
-    public func epochIndex(at date: Date) -> UInt64 {
-        let length = DurationSeconds.timeInterval(epochLength)
-        guard length > 0 else { return 0 }
-        let elapsed = date.timeIntervalSince1970
-        guard elapsed > 0 else { return 0 }
-        return UInt64(elapsed / length)
-    }
-}
-
 public struct CloudKitTrustConfiguration: Sendable, Equatable {
     public var scope: CloudKitContainerScope
     public var maxSlotsPerAccount: Int

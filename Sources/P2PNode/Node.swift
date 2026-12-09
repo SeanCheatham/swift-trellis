@@ -412,12 +412,14 @@ public actor PeerSession {
 /// Build a `NodeIdentity` with `NodeIdentityFactory`, pass a `SystemConnector`, then `listen` or `dial`.
 /// Trust defaults to `AllowAuthenticatedPeers`, which is authenticated connectivity without peer exchange.
 /// Pass `trust` for `InviteOnlyPolicy`, `TrustOnFirstUsePolicy`, or a `P2PCloudKit` policy.
+/// `paths` defaults to publishing candidates and upgrading off the relay. Pass `RelayOnlyPaths` to keep named peers there.
 /// Pass `admission` to ask the user before a session is adopted. Read events from `subscribe()`.
 public actor P2PNode {
     public let identity: any NodeIdentity
     private let connector: any NodeConnector
     private let trust: any IdentityTrustPolicy
     private let admission: any PeerAdmission
+    private let paths: any PathPolicy
     private let limits: ResourceLimits
     private let policy: HandshakePolicy
     private let peering: PeeringPolicy
@@ -461,12 +463,15 @@ public actor P2PNode {
     private var establishing: [PeerID: Int] = [:]
     private var inboundHandshakes = 0
     private var quietDrops: [PeerID: PeerSession] = [:]
+    /// Peers that already received this node's direct candidates during the current session.
+    private var publishedCandidatesTo: Set<PeerID> = []
 
     public init(
         identity: any NodeIdentity,
         connector: any NodeConnector,
         trust: any IdentityTrustPolicy = AllowAuthenticatedPeers(),
         admission: any PeerAdmission = AdmitAuthenticatedPeers(),
+        paths: any PathPolicy = AllowDirectPaths(),
         limits: ResourceLimits = .default,
         policy: HandshakePolicy = HandshakePolicy(),
         peering: PeeringPolicy = .default
@@ -475,6 +480,7 @@ public actor P2PNode {
         self.connector = connector
         self.trust = trust
         self.admission = admission
+        self.paths = paths
         self.limits = limits
         self.policy = policy
         self.peering = peering
@@ -647,7 +653,8 @@ public actor P2PNode {
             throw P2PError.cancelled
         }
         candidates.sort { $0.priority > $1.priority }
-        let direct = candidates.filter { $0.path != .relay }
+        let directAllowed = await allowsDirect(peer)
+        let direct = directAllowed ? candidates.filter { $0.path != .relay } : []
         let allowRelay = candidates.contains { $0.path == .relay }
         let selected: SelectedLink
         do {
@@ -787,11 +794,19 @@ public actor P2PNode {
     }
 
     /// Re-reads the trust policy after new epoch proofs or a cache refresh.
+    /// A peer that newly reaches a direct path publishes candidates and leaves the relay.
     public func refreshTrust(_ identity: PeerPublicIdentity) async {
-        guard sessions[identity.peerID] != nil else { return }
-        assessments[identity.peerID] = await trust.assessment(for: identity)
+        let peer = identity.peerID
+        guard sessions[peer] != nil else { return }
+        let before = await allowsDirect(peer)
+        assessments[peer] = await trust.assessment(for: identity)
         reassign()
         await applyQuotas()
+        guard await allowsDirect(peer), !before, let session = sessions[peer] else { return }
+        await publishCandidates(to: session)
+        if await session.path == .relay {
+            await tryUpgrade(peer)
+        }
     }
 
     /// Control-channel handler. The body is JSON for `Message`.
@@ -1231,9 +1246,23 @@ public actor P2PNode {
         }
     }
 
+    private func allowsDirect(_ peer: PeerID) async -> Bool {
+        await paths.allowsDirectPath(to: peer, assessment: assessments[peer] ?? .unverified)
+    }
+
     private func publishCandidates(to session: PeerSession) async {
-        guard let record = try? await makeAddressRecord(), let body = try? JSONEncoder().encode(record) else { return }
-        try? await session.transmit(body, protocolID: TrellisProtocol.candidates, metered: false)
+        let peer = await session.peer
+        guard await allowsDirect(peer) else { return }
+        guard publishedCandidatesTo.insert(peer).inserted else { return }
+        guard let record = try? await makeAddressRecord(), let body = try? JSONEncoder().encode(record) else {
+            publishedCandidatesTo.remove(peer)
+            return
+        }
+        do {
+            try await session.transmit(body, protocolID: TrellisProtocol.candidates, metered: false)
+        } catch {
+            publishedCandidatesTo.remove(peer)
+        }
     }
 
     private func publishPeers(to session: PeerSession) async {
@@ -1344,6 +1373,8 @@ public actor P2PNode {
     private func tryUpgrade(_ peer: PeerID) async {
         guard !suspended, let session = sessions[peer] else { return }
         guard await session.path == .relay else { return }
+        guard await allowsDirect(peer) else { return }
+        await publishCandidates(to: session)
         let candidates = (directory[peer] ?? []).sorted { $0.priority > $1.priority }
         let locals = candidates.filter { $0.address?.reach == .local }
         if await promote(peer, session: session, candidates: locals) { return }
@@ -1450,6 +1481,7 @@ public actor P2PNode {
     }
 
     private func handlePunch(_ peer: PeerID, _ body: Data) async {
+        guard await allowsDirect(peer) else { return }
         guard let frame = try? JSONDecoder().decode(PunchFrame.self, from: body) else { return }
         if frame.step == 1, let waiter = punchWaiters[peer] {
             let owned = punchTokens[peer]
@@ -1610,6 +1642,7 @@ public actor P2PNode {
         admissionOrder[peer] = nil
         datagramGeneration[peer] = nil
         datagramNoted.remove(peer)
+        publishedCandidatesTo.remove(peer)
         idleTasks[peer]?.cancel()
         upgradeTasks[peer]?.cancel()
         punchTasks[peer]?.cancel()

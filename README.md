@@ -83,6 +83,18 @@ for await event in await node.subscribe() {
 
 A handshake that fails, including trust rejection, is `.handshakeFailed`. Pass `admission` to `P2PNode` when the app must accept a peer before the session is usable. Candidates and peer exchange are published only after admission. The default trust, `AllowAuthenticatedPeers`, is connect-only. `InviteOnlyPolicy`, a confirmed `TrustOnFirstUsePolicy`, and CloudKit records are the introduced peers that can hold routing slots. `TrustAssessment.unrestricted` is the explicit opt-out of those caps.
 
+`paths` defaults to `AllowDirectPaths`. After admission the node publishes its direct candidates, and a relay session moves onto a LAN, reflexive, or punched path. That hands the peer an IP. Pass `RelayOnlyPaths` to skip publication, upgrade, and hole punching except for peers the app names. Before the handshake the assessment is `.unverified`, so this dials the relay and leaves the session there until the peer reaches the tier. The closure form names peers by id.
+
+```swift
+let node = P2PNode(
+    identity: identity,
+    connector: connector,
+    paths: RelayOnlyPaths(minimumTier: .routing)
+)
+```
+
+`EpochChain` and `TrustTierCriteria` are part of `P2PNode`. A trust policy can score `EpochChain.activeStreak` and return `TrustAssessment(tier: .routing, introduced: true)` without importing CloudKit. `AllowAuthenticatedPeers` stays connect-only, so the mesh still does not grow past peers the app introduces. `P2PCloudKit` remains the stricter policy: the key is bound to an iCloud account, and peering still gives that account at most two routing slots.
+
 `register` is the control channel and accepts Codable values or raw `Data`. Payloads larger than `ResourceLimits.maxControlBytes` are rejected with the protocol id in the error; use `openStream` for those. `send` takes the app's `JSONEncoder`. `registerRequest` answers `session.request`. A protocol id or datagram with no handler emits `.unhandled`.
 
 Share `ContactCard.text()` instead of a bare PeerID. `issueContact` signs this node's card. `dial(_:)` and `ingestContact` verify it, remember the display name, and install a live address record. `SystemKeychain` takes the app's service name and an optional keychain access group.
@@ -104,6 +116,6 @@ _ = try await trust.register(identity.publicIdentity)
 let node = P2PNode(identity: identity, connector: connector, trust: trust)
 ```
 
-`LocalEpochChain.proof` makes the next epoch step. Pass that step to `trust.noteEpochProof`.
+`LocalEpochChain.proof` makes the next epoch step. Pass that step to `trust.noteEpochProof`. The same step verifies under `EpochChain` for a policy that does not use CloudKit.
 
 `swift run TrellisApp` opens a small macOS window with the same listen and dial actions.

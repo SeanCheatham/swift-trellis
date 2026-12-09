@@ -112,6 +112,7 @@ public typealias TrustPolicy = IdentityTrustPolicy
 /// Accepts any peer that has already proved possession of its ML-DSA-65 key.
 /// This is still authenticated. There is no unauthenticated success path.
 /// The assessment is `TrustAssessment.unverified`: connect only, no peer exchange.
+/// An app that wants routing slots implements `IdentityTrustPolicy` and can score `EpochChain` without CloudKit.
 /// Prefer this name. `OpenPolicy` is the same type.
 public struct AllowAuthenticatedPeers: IdentityTrustPolicy {
     public init() {}
