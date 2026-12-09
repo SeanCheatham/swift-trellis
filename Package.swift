@@ -8,13 +8,17 @@ let package = Package(
         .iOS("26.0"),
     ],
     products: [
+        // Apps depend on this product and `import P2PNode`.
         .library(name: "SwiftTrellis", targets: ["P2PNode"]),
+        // Layers under P2PNode. App code uses NodeIdentityFactory, SystemConnector, and P2PNode.
         .library(name: "P2PCore", targets: ["P2PCore"]),
         .library(name: "P2PCrypto", targets: ["P2PCrypto"]),
         .library(name: "P2PTransport", targets: ["P2PTransport"]),
         .library(name: "P2PTraversal", targets: ["P2PTraversal"]),
         .library(name: "P2PDiscovery", targets: ["P2PDiscovery"]),
+        // Same module as the SwiftTrellis product.
         .library(name: "P2PNode", targets: ["P2PNode"]),
+        // Optional. Not linked by SwiftTrellis. `import P2PCloudKit` and pass it as P2PNode's trust.
         .library(name: "P2PCloudKit", targets: ["P2PCloudKit"]),
         .executable(name: "p2p-relay", targets: ["P2PRelay"]),
         .executable(name: "p2p-demo", targets: ["P2PDemo"]),

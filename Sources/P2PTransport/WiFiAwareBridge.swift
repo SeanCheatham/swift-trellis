@@ -14,9 +14,10 @@ public struct WiFiAwareSession: Sendable {
     public static let inactive = WiFiAwareSession()
 }
 
-/// Starts a Wi-Fi Aware publish and subscribe pair when the app declared `serviceName`.
+/// Starts a Wi-Fi Aware publish and subscribe pair on iOS when `serviceName` is declared.
 /// Publisher connections are responders. Subscriber connections are initiators.
-/// The service has to be in the app's Wi-Fi Aware configuration; an unknown name stays quiet.
+/// The name has to be in both `WAPublishableService.allServices` and `WASubscribableService.allServices`.
+/// Nil, an unknown name, and macOS return `WiFiAwareSession.inactive`.
 public enum WiFiAwareBridge {
     public static func start(
         serviceName: String?,

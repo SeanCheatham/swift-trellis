@@ -189,8 +189,8 @@ struct DemoMain {
 
     Usage:
       p2p-demo identity [--software] [--hybrid] [--identity-file <path>]
-      p2p-demo listen --port <port> [--service-type <_name._udp>] [--relay-host <host> --relay-port <port>] [--software]
-      p2p-demo dial --peer <64-hex> [--record <base64>] [--address <host:port>] [--service-type <_name._udp>] [--relay-host <host> --relay-port <port>] [--message <text>]
+      p2p-demo listen --port <port> [--service-type <_name._udp>] [--relay-host <host> --relay-port <port>] [--identity-file <path>] [--software] [--hybrid] [--dry-run]
+      p2p-demo dial --peer <64-hex> [--record <base64>] [--address <host:port>] [--service-type <_name._udp>] [--relay-host <host> --relay-port <port>] [--message <text>] [--identity-file <path>] [--software] [--hybrid] [--dry-run]
       p2p-demo simulate
       p2p-demo --help
 

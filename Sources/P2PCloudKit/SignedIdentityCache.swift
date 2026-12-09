@@ -30,7 +30,7 @@ public struct CachedPeerIdentity: Sendable, Equatable {
     }
 }
 
-/// ML-DSA-65 signature over the cache body, so a edited file cannot promote a peer.
+/// ML-DSA-65 signature over the cache body, so an edited file cannot promote a peer.
 /// The signing key is this device's identity. A snapshot from another device does not verify.
 public actor SignedIdentityCache {
     private let signer: any NodeIdentity

@@ -72,19 +72,23 @@ extension IdentityTrustPolicy {
     }
 }
 
+/// Same type as `IdentityTrustPolicy`. Prefer `IdentityTrustPolicy`.
 public typealias TrustPolicy = IdentityTrustPolicy
 
 /// Accepts any peer that has already proved possession of its ML-DSA-65 key.
 /// This is still authenticated. There is no unauthenticated success path.
 /// Relays, Simulator builds, and `swift test` use this so they need no iCloud entitlement.
+/// Prefer this name. `OpenPolicy` is the same type.
 public struct AllowAuthenticatedPeers: IdentityTrustPolicy {
     public init() {}
     public func evaluate(_ identity: PeerPublicIdentity) async throws {}
 }
 
-/// `AllowAuthenticatedPeers` under the name used by entitlement-free deployments.
+/// Same type as `AllowAuthenticatedPeers`. Prefer `AllowAuthenticatedPeers`.
 public typealias OpenPolicy = AllowAuthenticatedPeers
 
+/// Accepts only the pinned ML-DSA-65 key for each PeerID. A different key for that id is rejected.
+/// Prefer this name. `PinnedKeysPolicy` is the same type.
 public struct InviteOnlyPolicy: IdentityTrustPolicy {
     public let pinnedMLDSAKeys: [PeerID: Data]
 
@@ -103,9 +107,10 @@ public struct InviteOnlyPolicy: IdentityTrustPolicy {
     }
 }
 
-/// `InviteOnlyPolicy` under the name used by entitlement-free deployments.
+/// Same type as `InviteOnlyPolicy`. Prefer `InviteOnlyPolicy`.
 public typealias PinnedKeysPolicy = InviteOnlyPolicy
 
+/// Keeps the first verified ML-DSA-65 key for each PeerID. A later different key is rejected.
 public actor TrustOnFirstUsePolicy: IdentityTrustPolicy {
     private var pinnedMLDSAKeys: [PeerID: Data]
 

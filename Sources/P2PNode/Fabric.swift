@@ -3,21 +3,29 @@ import P2PCore
 import P2PDiscovery
 import P2PTransport
 
+/// Dial and accept seam used by `P2PNode`. Apps use `SystemConnector`.
 public protocol NodeConnector: Sendable {
+    /// Candidates `dial` may try. Include a `.relay` candidate when a relay is configured.
     func candidates(for peer: PeerID) async -> [Candidate]
     /// Addresses this node can publish so a peer can try a direct path.
     func localCandidates() async -> [Candidate]
+    /// Opens one candidate.
     func connect(peer: PeerID, candidate: Candidate) async throws -> any MultiplexedLink
+    /// Binds the listener `P2PNode.listen` accepts from.
     func listen() async throws -> any ListeningLink
+    /// Opens a relay circuit to `peer`.
     func openRelay(to peer: PeerID) async throws -> any MultiplexedLink
     /// Links accepted from the relay. The node handshakes as the responder.
     func relayIncoming() async -> AsyncStream<any MultiplexedLink>
     /// Links this connector already opened. The node handshakes as the initiator.
     func initiatedConnections() async -> AsyncStream<any MultiplexedLink>
+    /// Peers found without an explicit dial. `P2PNode` emits `.discovered` for a new result.
     func discoveries() async -> AsyncStream<DiscoveredPeer>
     /// Datagrams from the listening port that open a remote NAT mapping.
     func sendPunchProbes(to addresses: [SocketAddress], token: Data, local: PeerID) async
+    /// Background, foreground, sleep, and wake. `P2PNode.handle` forwards here.
     func handle(_ signal: LifecycleSignal) async
+    /// Releases listeners, relay circuits, and discovery.
     func shutdown() async
 }
 

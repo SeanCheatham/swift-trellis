@@ -5,16 +5,24 @@ import P2PDiscovery
 import P2PTransport
 import P2PTraversal
 
+/// Connection and discovery events.
+///
+/// `P2PNode.events` is a single stream and keeps the newest 64. A second reader gets nothing; use `subscribe()`.
+/// The stream finishes at `shutdown`. Inbound handshake failures are logged and are not events.
+/// A protocol id with no handler is ignored. `messageDropped` is a failed Codable decode, and the string is that protocol id.
 public enum NodeEvent: Sendable, Equatable {
     case listening(UInt16)
+    /// A PeerID the connector found. This is not a connection.
     case discovered(PeerID)
     case connected(PeerID, PathKind)
     case pathChanged(PeerID, PathKind)
     case disconnected(PeerID, String)
+    /// A Codable `register` handler failed to decode. The string is the protocol id.
     case messageDropped(PeerID, String)
     case lifecycle(LifecycleSignal)
 }
 
+/// Protocol ids the node consumes itself. `register` for one of these does not run.
 public enum TrellisProtocol {
     public static let candidates = "trellis.candidates"
     public static let keepalive = "trellis.keepalive"
@@ -23,6 +31,7 @@ public enum TrellisProtocol {
     public static let request = "trellis.request"
 }
 
+/// Id and body carried by `PeerSession.request` and the `registerStream` reply.
 public struct CorrelatedMessage: Sendable, Equatable {
     public var id: UInt64
     public var body: Data
@@ -52,6 +61,7 @@ private struct PunchFrame: Codable, Sendable {
     var token: Data = Data()
 }
 
+/// Length-prefixed protocol id and body. `openStream` sends one empty body before the caller's bytes.
 public enum ProtocolFrame {
     public static func encode(protocolID: String, body: Data) throws -> Data {
         var writer = ByteWriter()
@@ -69,9 +79,14 @@ public enum ProtocolFrame {
     }
 }
 
+/// One connected peer.
+///
+/// `send` writes the control channel. `openStream`, `request`, and datagrams are separate paths.
 public actor PeerSession {
     public let peer: PeerID
+    /// True when this node opened the connection.
     public let localIsInitiator: Bool
+    /// Path this session is using. A move to another path emits `pathChanged`.
     public private(set) var path: PathKind
     private var app: SealedChannel
     private var inbound: SealedChannel
@@ -113,14 +128,17 @@ public actor PeerSession {
         self.datagramKeys = keys.derived(label: "trellis-datagram-v1")
     }
 
+    /// JSON on the control channel. The peer's Codable `register` handler for `protocolID` receives it.
     public func send<Message: Codable & Sendable>(_ message: Message, protocolID: String) async throws {
         try await transmit(try JSONEncoder().encode(message), protocolID: protocolID, metered: true)
     }
 
+    /// Raw bytes on the control channel. Pair this with the `Data` overload of `register`.
     public func send(_ body: Data, protocolID: String) async throws {
         try await transmit(body, protocolID: protocolID, metered: true)
     }
 
+    /// Opens a stream and sends one frame naming `protocolID`. The peer's `registerStream` handler then receives the channel.
     public func openStream(protocolID: String, direction: StreamDirection) async throws -> any MessageChannel {
         let raw = try await link.openStream(direction)
         let protected = try await protect(raw, openedLocally: true)
@@ -128,6 +146,8 @@ public actor PeerSession {
         return protected
     }
 
+    /// Sends one datagram. The peer receives it only after `registerDatagram`.
+    /// A payload that does not fit the datagram budget throws `P2PError.resourceLimit`.
     public func sendDatagram(_ payload: Data) async throws {
         let quic = await transportDatagrams()
         let budget = quic ? limits.maxDatagramBytes : limits.maxDatagramBytes - RecordBox.overhead
@@ -153,6 +173,7 @@ public actor PeerSession {
         lastActivity = .now
     }
 
+    /// Next datagram on this session. After `registerDatagram`, the node is already reading these.
     public func receiveDatagram() async throws -> Data {
         let token = generation
         let current = link
@@ -176,6 +197,9 @@ public actor PeerSession {
         return plain
     }
 
+    /// Opens a bidirectional stream, sends one `CorrelatedMessage`, and returns the reply body with the same id.
+    /// The peer answers from `registerStream` by sending one `CorrelatedMessage` back.
+    /// Throws `P2PError.idleTimeout` when `timeout` elapses.
     public func request(_ body: Data, protocolID: String, timeout: Duration) async throws -> Data {
         let id = requestID
         requestID += 1
@@ -258,6 +282,7 @@ public actor PeerSession {
         windowStart = .now
     }
 
+    /// Closes the session. The node's reader then emits `disconnected`.
     public func close() async {
         guard !closedSession else { return }
         closedSession = true
@@ -358,8 +383,13 @@ public actor PeerSession {
     }
 }
 
+/// App entry point.
+///
+/// Build a `NodeIdentity` with `NodeIdentityFactory`, pass a `SystemConnector`, then `listen` or `dial`.
+/// Trust defaults to `AllowAuthenticatedPeers`. Pass `trust` for `InviteOnlyPolicy`, `TrustOnFirstUsePolicy`, or a `P2PCloudKit` policy.
 public actor P2PNode {
     public let identity: any NodeIdentity
+    /// Single-consumer stream of `NodeEvent`, keeping the newest 64. Another loop needs `subscribe()`.
     public let events: AsyncStream<NodeEvent>
     private let eventsContinuation: AsyncStream<NodeEvent>.Continuation
     private let connector: any NodeConnector
@@ -429,9 +459,12 @@ public actor P2PNode {
         ]
     }
 
+    /// This node's PeerID.
     public var peerID: PeerID { identity.publicIdentity.peerID }
+    /// True after `willBackground` or `willSleep`, until foreground or wake.
     public var isSuspended: Bool { suspended }
 
+    /// A further event stream with its own 64-event buffer. `shutdown` finishes it.
     public func subscribe() -> AsyncStream<NodeEvent> {
         let id = UUID()
         let pair = AsyncStream.makeStream(of: NodeEvent.self, bufferingPolicy: .bufferingNewest(64))
@@ -442,14 +475,20 @@ public actor P2PNode {
         return pair.stream
     }
 
+    /// Live session for `peer`, or nil when there is none.
     public func session(for peer: PeerID) -> PeerSession? { sessions[peer] }
 
+    /// Connected PeerIDs, ordered by hex.
     public func connectedPeers() -> [PeerID] {
         sessions.keys.sorted { $0.hex < $1.hex }
     }
 
+    /// Public identity from the handshake, or nil when `peer` is not connected.
     public func peerIdentity(_ peer: PeerID) -> PeerPublicIdentity? { identities[peer] }
 
+    /// Accepts connections. After this has succeeded, another call returns without binding again.
+    /// Advertises the connector's Bonjour service and reserves a relay circuit when a relay was configured, so another node can `dial` this PeerID first.
+    /// A failed inbound handshake is logged and dropped.
     public func listen() async throws {
         startWatchers()
         if listening { return }
@@ -474,6 +513,9 @@ public actor P2PNode {
         }
     }
 
+    /// Dials `peer`, or returns the session that already exists.
+    /// Direct candidates and a configured relay are raced, so a relay is enough without discovery.
+    /// Throws `P2PError.relayUnavailable` when neither is available, and `P2PError.resourceLimit` at `ResourceLimits.maxConnections`.
     public func dial(_ peer: PeerID) async throws -> PeerSession {
         startWatchers()
         if let existing = sessions[peer] { return existing }
@@ -517,10 +559,12 @@ public actor P2PNode {
         install(record)
     }
 
+    /// Signed local addresses a peer can `ingestRecord` before dialing. Nil when this node has no publishable address.
     public func currentAddressRecord() async throws -> SignedAddressRecord? {
         try await makeAddressRecord()
     }
 
+    /// Adds dial candidates for `peer`. `dial` merges them with the connector's candidates.
     public func remember(_ peer: PeerID, candidates: [Candidate]) {
         var existing = directory[peer] ?? []
         for candidate in candidates where !existing.contains(candidate) {
@@ -529,6 +573,7 @@ public actor P2PNode {
         directory[peer] = existing
     }
 
+    /// Stores the candidates from a discovery result. The discovery watcher already calls this.
     public func ingest(_ discovered: DiscoveredPeer) {
         remember(discovered.peer, candidates: discovered.candidates)
     }
@@ -543,32 +588,39 @@ public actor P2PNode {
         return accepted
     }
 
+    /// Candidates stored by `remember` and `ingest` for `peer`.
     public func rememberedCandidates(for peer: PeerID) -> [Candidate] {
         directory[peer] ?? []
     }
 
+    /// Roles granted to a connected peer. Empty when `peer` is not connected.
     public func roles(of peer: PeerID) -> PeerRoles {
         assignments[peer]?.roles ?? []
     }
 
+    /// Relay scheduling weight from the peering policy. Zero when `peer` is not connected.
     public func relayPriority(of peer: PeerID) -> Int {
         assignments[peer]?.relayPriority ?? 0
     }
 
+    /// Quota assigned after the handshake, or zero when `peer` has no assignment.
     public func bandwidthQuota(of peer: PeerID) -> Int {
         assignments[peer]?.bandwidthQuota ?? 0
     }
 
+    /// Tier from the last handshake or `refreshTrust`, or nil when `peer` is not connected.
     public func trustTier(of peer: PeerID) -> TrustTier? {
         assessments[peer]?.tier
     }
 
+    /// Connected peers that hold a routing slot, ordered by hex.
     public func routingPeers() -> [PeerID] {
         assignments.compactMap { peer, assignment in
             assignment.roles.contains(.routingSlot) ? peer : nil
         }.sorted { $0.hex < $1.hex }
     }
 
+    /// Records an observed address and recomputes roles and bandwidth quotas.
     public func noteRemoteAddress(_ address: SocketAddress, for peer: PeerID) async {
         addresses[peer] = address
         reassign()
@@ -583,6 +635,9 @@ public actor P2PNode {
         await applyQuotas()
     }
 
+    /// Control-channel handler. The body is JSON for `Message`.
+    /// A decode failure emits `messageDropped`. A later register for the same id replaces this handler.
+    /// An id with no handler is ignored. Ids in `TrellisProtocol` are consumed before any handler.
     public func register<Message: Codable & Sendable>(
         protocolID: String,
         as type: Message.Type = Message.self,
@@ -599,6 +654,7 @@ public actor P2PNode {
         }
     }
 
+    /// Control-channel handler for raw bytes. Replaces any handler already registered for `protocolID`.
     public func register(
         protocolID: String,
         _ handler: @escaping @Sendable (PeerID, Data) async -> Void
@@ -606,6 +662,9 @@ public actor P2PNode {
         handlers[protocolID] = handler
     }
 
+    /// Handler for streams opened with `openStream` or `request`. The frame that names `protocolID` is already consumed.
+    /// `request` then sends one `CorrelatedMessage`. Write one `CorrelatedMessage` with the same id back.
+    /// An inbound stream with no handler is closed, and no event is emitted.
     public func registerStream(
         protocolID: String,
         _ handler: @escaping @Sendable (PeerID, any MessageChannel) async -> Void
@@ -613,6 +672,8 @@ public actor P2PNode {
         streamHandlers[protocolID] = handler
     }
 
+    /// Receives datagrams for current and later sessions. A later call replaces the handler.
+    /// Datagrams are discarded until this is set. Do not also call `PeerSession.receiveDatagram`.
     public func registerDatagram(_ handler: @escaping @Sendable (PeerID, Data) async -> Void) {
         datagramHandler = handler
         for session in sessions.values {
@@ -620,6 +681,8 @@ public actor P2PNode {
         }
     }
 
+    /// Forwards background, foreground, sleep, and wake to the connector.
+    /// Background and sleep pause path upgrades and reconnects. Foreground and wake resume them.
     public func handle(_ signal: LifecycleSignal) async {
         suspended = signal == .willBackground || signal == .willSleep
         emit(.lifecycle(signal))
@@ -640,6 +703,7 @@ public actor P2PNode {
         }
     }
 
+    /// Stops listening, closes every session, and finishes `events` and each `subscribe()` stream.
     public func shutdown() async {
         listening = false
         await listener?.stop()

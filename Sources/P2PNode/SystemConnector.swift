@@ -9,6 +9,12 @@ import P2PTraversal
 
 /// QUIC connector used by apps. A direct path and the relay are raced.
 /// The relay circuit stays end to end encrypted.
+///
+/// `port` 0 lets the system pick the UDP port. `listen` reports the bound port.
+/// `reflect` nil sends reflexive probes to the active relay host on UDP 3478.
+/// `relays` are tried after `relay`. `serviceType` must match an `NSBonjourServices` entry.
+/// `wifiAwareService` runs only on iOS, and only when that name is in both
+/// `WAPublishableService.allServices` and `WASubscribableService.allServices`. Otherwise that path stays inactive.
 public actor SystemConnector: NodeConnector {
     private let limits: ResourceLimits
     private let identity: any NodeIdentity
