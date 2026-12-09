@@ -152,17 +152,27 @@ public struct UPnPMapping {
     }
 
     public static func serviceURN(in descriptionXML: String) -> String {
-        let ip = descriptionXML.contains("WANIPConnection")
-        let ppp = descriptionXML.contains("WANPPPConnection")
-        if ppp && !ip { return wanPPP }
+        if controlURL(in: descriptionXML, service: "WANIPConnection", base: "http://localhost/") != nil {
+            return wanIP
+        }
+        if controlURL(in: descriptionXML, service: "WANPPPConnection", base: "http://localhost/") != nil {
+            return wanPPP
+        }
         return wanIP
     }
 
     private static func controlURL(in descriptionXML: String, service: String, base: String) -> String? {
-        guard let serviceRange = descriptionXML.range(of: service) else { return nil }
-        let start = descriptionXML.index(serviceRange.lowerBound, offsetBy: -240, limitedBy: descriptionXML.startIndex) ?? descriptionXML.startIndex
-        let end = descriptionXML.index(serviceRange.upperBound, offsetBy: 480, limitedBy: descriptionXML.endIndex) ?? descriptionXML.endIndex
-        return firstControlURL(in: String(descriptionXML[start..<end]), base: base)
+        var rest = Substring(descriptionXML)
+        while let start = rest.range(of: "<service>") {
+            let after = rest[start.upperBound...]
+            guard let end = after.range(of: "</service>") else { return nil }
+            let block = String(after[..<end.lowerBound])
+            if block.contains(service), let url = firstControlURL(in: block, base: base) {
+                return url
+            }
+            rest = after[end.upperBound...]
+        }
+        return nil
     }
 
     private static func firstControlURL(in descriptionXML: String, base: String) -> String? {

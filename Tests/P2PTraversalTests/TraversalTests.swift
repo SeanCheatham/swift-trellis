@@ -50,6 +50,19 @@ import Testing
     #expect(UPnPMapping.location(in: location) == "http://10.0.0.1:5000/rootDesc.xml")
     let xml = "<service><controlURL>/ctl/IPConn</controlURL></service>"
     #expect(UPnPMapping.controlURL(in: xml, base: "http://10.0.0.1:5000/rootDesc.xml") == "http://10.0.0.1:5000/ctl/IPConn")
+    let both = """
+    <serviceList>
+    <service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/ctl/PPP</controlURL></service>
+    <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IP</controlURL></service>
+    </serviceList>
+    """
+    #expect(UPnPMapping.controlURL(in: both, base: "http://10.0.0.1:5000/rootDesc.xml") == "http://10.0.0.1:5000/ctl/IP")
+    #expect(UPnPMapping.serviceURN(in: both) == UPnPMapping.wanIP)
+    let pppOnly = """
+    <service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/ctl/PPP</controlURL></service>
+    """
+    #expect(UPnPMapping.controlURL(in: pppOnly, base: "http://10.0.0.1:5000/rootDesc.xml") == "http://10.0.0.1:5000/ctl/PPP")
+    #expect(UPnPMapping.serviceURN(in: pppOnly) == UPnPMapping.wanPPP)
     let body = String(decoding: UPnPMapping.addPortMappingBody(externalPort: 40000, internalClient: "10.0.0.2", internalPort: 9000, lifetime: 3600), as: UTF8.self)
     #expect(body.contains("<NewExternalPort>40000</NewExternalPort>"))
     #expect(body.contains("<NewProtocol>UDP</NewProtocol>"))
@@ -247,6 +260,51 @@ import Testing
     let next = try await clientB.nextIncoming()
     _ = try await clientB.accept(next)
     _ = try await redialed
+}
+
+@Test func idleRelayClientIsDroppedAndItsCircuitsClose() async throws {
+    let limits = RelayLimits(idleTimeout: .milliseconds(80))
+    let relay = RelayServer(limits: limits)
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let bob = try SoftwareNodeIdentity(hybridP256: false)
+    let aliceToRelay = MessagePipe(capacity: 65_536)
+    let relayToAlice = MessagePipe(capacity: 65_536)
+    let bobToRelay = MessagePipe(capacity: 65_536)
+    let relayToBob = MessagePipe(capacity: 65_536)
+    let aliceBinding = Data(repeating: 13, count: 32)
+    let bobBinding = Data(repeating: 14, count: 32)
+    await relay.attach(DuplexPipe(send: relayToAlice, receive: aliceToRelay), binding: aliceBinding)
+    await relay.attach(DuplexPipe(send: relayToBob, receive: bobToRelay), binding: bobBinding)
+    let clientA = RelayClient(
+        channel: DuplexPipe(send: aliceToRelay, receive: relayToAlice),
+        registration: try RelayRegistration.sign(identity: alice, binding: aliceBinding),
+        limits: limits
+    )
+    let clientB = RelayClient(
+        channel: DuplexPipe(send: bobToRelay, receive: relayToBob),
+        registration: try RelayRegistration.sign(identity: bob, binding: bobBinding),
+        limits: limits
+    )
+    try await clientA.register()
+    try await clientB.register()
+    await clientA.setQuiesced(true)
+    await clientB.setQuiesced(true)
+    async let dialed = clientA.dial(bob.publicIdentity.peerID)
+    let incoming = try await clientB.nextIncoming()
+    let circuitB = try await clientB.accept(incoming)
+    _ = try await dialed
+    let closed = Task { try await circuitB.receive() }
+    for _ in 0..<40 {
+        if await relay.clientCount == 0 { break }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(await relay.clientCount == 0)
+    #expect(await relay.circuitCount == 0)
+    let result = await closed.result
+    guard case .failure = result else {
+        Issue.record("idle circuit stayed open")
+        return
+    }
 }
 
 @Test func relayKeepsPayloadsOpaqueAndDirectPathUpgrades() async throws {

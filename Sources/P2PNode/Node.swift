@@ -79,7 +79,7 @@ public actor PeerSession {
     private let keys: SessionKeys
     private let role: DirectionRole
     private let limits: ResourceLimits
-    private let datagramKeys: SessionKeys
+    private var datagramKeys: SessionKeys
     private var lastActivity = ContinuousClock.now
     private var generation = 0
     private var bandwidthQuota = Int.max
@@ -326,6 +326,7 @@ public actor PeerSession {
         }
         datagramSendCounter = 0
         datagramReceiveCounter = 0
+        datagramKeys = keys.derived(label: "trellis-datagram-v1\n\(generation)")
         await previous.close()
         await previousLink.close()
     }
@@ -392,6 +393,7 @@ public actor P2PNode {
     private var addressSequence: UInt64 = 0
     private var publishedRecord: SignedAddressRecord?
     private var punchWaiters: [PeerID: CheckedContinuation<PunchFrame?, Never>] = [:]
+    private var punchTokens: [PeerID: Data] = [:]
     private var subscribers: [UUID: AsyncStream<NodeEvent>.Continuation] = [:]
     private var streamHandlers: [String: @Sendable (PeerID, any MessageChannel) async -> Void] = [:]
     private var datagramHandler: (@Sendable (PeerID, Data) async -> Void)?
@@ -1064,6 +1066,10 @@ public actor P2PNode {
                 await link.close()
                 continue
             }
+            guard sessions[peer] === session else {
+                await upgraded.close()
+                return false
+            }
             await session.replace(app: upgraded.takeApp(), link: link, path: await link.path().kind)
             if let address = candidate.address {
                 confirmed[peer, default: []].insert(address)
@@ -1087,42 +1093,49 @@ public actor P2PNode {
     }
 
     private func runPunch(_ peer: PeerID) async {
-        defer { punchTasks[peer] = nil }
+        defer {
+            punchTasks[peer] = nil
+            punchTokens[peer] = nil
+        }
         guard sessions[peer] != nil else { return }
+        let local = identity.publicIdentity.peerID
         let started = ContinuousClock.now
         let token = SystemRandom.bytes(16)
+        punchTokens[peer] = token
         guard let reply = await exchangePunch(peer, frame: PunchFrame(step: 1, delayMillis: 0, token: token)), reply.step == 1 else { return }
+        let shared = sharedPunchToken(local: local, peer: peer, offered: token, reply: reply)
+        if shared != token {
+            punchTokens[peer] = shared
+            try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 1, delayMillis: 0, token: shared)), protocolID: TrellisProtocol.punch, metered: false)
+        }
         let elapsed = ContinuousClock.now - started
         let millis = UInt32(min(2_000, max(0, elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000)))
-        try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 2, delayMillis: millis, token: token)), protocolID: TrellisProtocol.punch, metered: false)
+        try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 2, delayMillis: millis, token: shared)), protocolID: TrellisProtocol.punch, metered: false)
         if millis > 0 { try? await Task.sleep(for: .milliseconds(millis)) }
         guard let session = sessions[peer], await session.path == .relay else { return }
         let publics = (directory[peer] ?? []).filter { $0.address?.reach == .publicInternet }
-        await connector.sendPunchProbes(to: publics.compactMap(\.address), token: token, local: identity.publicIdentity.peerID)
+        await connector.sendPunchProbes(to: publics.compactMap(\.address), token: shared, local: local)
         _ = await promote(peer, session: session, candidates: publics)
     }
 
-    private func exchangePunch(_ peer: PeerID, frame: PunchFrame) async -> PunchFrame? {
-        await withTaskGroup(of: PunchFrame?.self) { group in
-            group.addTask {
-                await withCheckedContinuation { continuation in
-                    Task { await self.armPunch(peer, frame: frame, continuation: continuation) }
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(2))
-                await self.failPunch(peer)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first ?? nil
-        }
+    private func sharedPunchToken(local: PeerID, peer: PeerID, offered: Data, reply: PunchFrame) -> Data {
+        guard local.hex > peer.hex, reply.token.count == 16 else { return offered }
+        return reply.token
     }
 
-    private func armPunch(_ peer: PeerID, frame: PunchFrame, continuation: CheckedContinuation<PunchFrame?, Never>) {
-        punchWaiters[peer] = continuation
-        Task { try? await self.sessions[peer]?.transmit(self.punchData(frame), protocolID: TrellisProtocol.punch, metered: false) }
+    private func exchangePunch(_ peer: PeerID, frame: PunchFrame) async -> PunchFrame? {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<PunchFrame?, Never>) in
+                punchWaiters[peer] = continuation
+                Task { try? await self.sessions[peer]?.transmit(self.punchData(frame), protocolID: TrellisProtocol.punch, metered: false) }
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    await self.failPunch(peer)
+                }
+            }
+        } onCancel: {
+            Task { await self.failPunch(peer) }
+        }
     }
 
     private func failPunch(_ peer: PeerID) {
@@ -1131,12 +1144,23 @@ public actor P2PNode {
 
     private func handlePunch(_ peer: PeerID, _ body: Data) async {
         guard let frame = try? JSONDecoder().decode(PunchFrame.self, from: body) else { return }
+        if frame.step == 1, let waiter = punchWaiters[peer] {
+            let owned = punchTokens[peer]
+            let local = identity.publicIdentity.peerID
+            let theirsWins = local.hex > peer.hex && frame.token.count == 16 && frame.token != owned
+            let echo = owned == nil || frame.token == owned
+            if theirsWins || echo {
+                punchWaiters[peer] = nil
+                waiter.resume(returning: frame)
+            }
+            return
+        }
         if let waiter = punchWaiters.removeValue(forKey: peer) {
             waiter.resume(returning: frame)
             return
         }
         if frame.step == 1 {
-            let token = frame.token.isEmpty ? SystemRandom.bytes(16) : frame.token
+            let token = frame.token.count == 16 ? frame.token : SystemRandom.bytes(16)
             try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 1, delayMillis: 0, token: token)), protocolID: TrellisProtocol.punch, metered: false)
             return
         }

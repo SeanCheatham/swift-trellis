@@ -165,13 +165,14 @@ public actor RelayServer {
         while true {
             let bytes: Data
             do {
-                bytes = try await channel.receive()
+                bytes = try await Self.receive(channel, idle: limits.idleTimeout)
             } catch {
                 if let local {
                     if await forget(local, channel: channel, notify: true) {
                         TrellisLog.relay.info("relay drop \(TrellisLog.prefix(local), privacy: .public)")
                     }
                 }
+                await channel.close()
                 return
             }
             guard let frame = try? RelayFrame.decode(bytes) else { continue }
@@ -296,6 +297,20 @@ public actor RelayServer {
 
     private static func sameChannel(_ lhs: any MessageChannel, _ rhs: any MessageChannel) -> Bool {
         (lhs as AnyObject) === (rhs as AnyObject)
+    }
+
+    private static func receive(_ channel: any MessageChannel, idle: Duration) async throws -> Data {
+        let limit = idle > .zero ? idle : .seconds(45)
+        return try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask { try await channel.receive() }
+            group.addTask {
+                try await Task.sleep(for: limit)
+                throw P2PError.idleTimeout
+            }
+            guard let value = try await group.next() else { throw P2PError.idleTimeout }
+            group.cancelAll()
+            return value
+        }
     }
 }
 

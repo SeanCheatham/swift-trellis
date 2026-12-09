@@ -85,21 +85,35 @@ public actor MessagePipe: MessageChannel {
             return data
         }
         if closed { throw P2PError.connectionClosed }
-        return try await withCheckedThrowingContinuation { readers.append($0) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+                if closed {
+                    continuation.resume(throwing: P2PError.connectionClosed)
+                } else {
+                    readers.append(continuation)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelReaders() }
+        }
     }
 
     public func close() {
         guard !closed else { return }
         closed = true
-        let pendingReaders = readers
+        cancelReaders(P2PError.connectionClosed)
         let pendingWriters = writers
-        readers.removeAll()
         writers.removeAll()
-        for reader in pendingReaders {
-            reader.resume(throwing: P2PError.connectionClosed)
-        }
         for writer in pendingWriters {
             writer.resume(throwing: P2PError.connectionClosed)
+        }
+    }
+
+    private func cancelReaders(_ error: Error = CancellationError()) {
+        let pendingReaders = readers
+        readers.removeAll()
+        for reader in pendingReaders {
+            reader.resume(throwing: error)
         }
     }
 
