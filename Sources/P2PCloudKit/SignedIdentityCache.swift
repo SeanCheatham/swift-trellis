@@ -49,7 +49,7 @@ public actor SignedIdentityCache {
             body = loaded.body
             signature = loaded.signature
         } else {
-            body = Self.canonical([:])
+            body = try Self.canonical([:])
             signature = try signer.signMLDSA(body, context: Self.context)
         }
     }
@@ -93,7 +93,7 @@ public actor SignedIdentityCache {
     }
 
     private func resign() throws {
-        body = Self.canonical(entries)
+        body = try Self.canonical(entries)
         signature = try signer.signMLDSA(body, context: Self.context)
         try persist()
     }
@@ -123,22 +123,25 @@ public actor SignedIdentityCache {
     private func encoded() throws -> Data {
         var writer = ByteWriter()
         writer.bytes(body)
-        writer.len32(signature)
+        try writer.len32(signature)
         return writer.data
     }
 
     private static let context = Data("trellis-identity-cache-v1".utf8)
 
-    private static func canonical(_ entries: [Data: CachedPeerIdentity]) -> Data {
+    private static func canonical(_ entries: [Data: CachedPeerIdentity]) throws -> Data {
         var writer = ByteWriter()
         writer.bytes(Data("TRID".utf8))
         writer.u8(1)
         let ordered = entries.values.sorted { $0.peerID.lexicographicallyPrecedes($1.peerID) }
+        guard ordered.count <= Int(UInt32.max) else {
+            throw P2PError.resourceLimit("identity cache is too large")
+        }
         writer.u32(UInt32(ordered.count))
         for entry in ordered {
             writer.bytes(entry.peerID)
             writer.bytes(entry.mldsaPublicKey)
-            writer.len16(Data(entry.accountID.utf8))
+            try writer.len16(Data(entry.accountID.utf8))
             writer.u16(UInt16(max(0, min(entry.slot, Int(UInt16.max)))))
             writer.u64(UInt64(clamping: millis(entry.creationDate)))
             writer.u64(UInt64(clamping: millis(entry.cachedAt)))

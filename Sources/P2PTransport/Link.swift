@@ -35,7 +35,12 @@ public protocol MultiplexedLink: Sendable {
     func nextInbound() async throws -> InboundStream
     func sendDatagram(_ payload: Data) async throws
     func receiveDatagram() async throws -> Data
+    func remoteAddress() async -> SocketAddress?
     func close() async
+}
+
+extension MultiplexedLink {
+    public func remoteAddress() async -> SocketAddress? { nil }
 }
 
 public protocol ListeningLink: Sendable {

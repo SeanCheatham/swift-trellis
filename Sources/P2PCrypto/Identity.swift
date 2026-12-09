@@ -277,10 +277,10 @@ public struct SoftwareNodeIdentity: NodeIdentity {
         writer.u8(1)
         writer.u8(2)
         writer.u8(p256 == nil ? 0 : 1)
-        writer.len32(mldsa.integrityCheckedRepresentation)
-        writer.len32(mlkem.integrityCheckedRepresentation)
+        try writer.len32(mldsa.integrityCheckedRepresentation)
+        try writer.len32(mlkem.integrityCheckedRepresentation)
         if let p256 {
-            writer.len32(p256.rawRepresentation)
+            try writer.len32(p256.rawRepresentation)
         }
         return writer.data
     }
@@ -345,10 +345,10 @@ public struct SecureEnclaveNodeIdentity: NodeIdentity {
         writer.u8(1)
         writer.u8(1)
         writer.u8(p256 == nil ? 0 : 1)
-        writer.len32(mldsa.dataRepresentation)
-        writer.len32(mlkem.dataRepresentation)
+        try writer.len32(mldsa.dataRepresentation)
+        try writer.len32(mlkem.dataRepresentation)
         if let p256 {
-            writer.len32(p256.dataRepresentation)
+            try writer.len32(p256.dataRepresentation)
         }
         return writer.data
     }

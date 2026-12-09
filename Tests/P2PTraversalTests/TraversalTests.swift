@@ -61,6 +61,16 @@ import Testing
     let observed = SocketAddress(host: "203.0.113.9", port: 41000)
     let response = Reflector.response(transaction: request.dropFirst(4), observed: observed)
     #expect(Reflector.parseResponse(response!, transaction: transaction) == observed)
+    let ipv6 = SocketAddress(host: "2001:db8::1", port: 41000)
+    let v6 = Reflector.response(transaction: transaction, observed: ipv6)
+    #expect(Reflector.parseResponse(v6!, transaction: transaction) == ipv6)
+}
+
+@Test func lengthPrefixRejectsAnOverflow() {
+    var writer = ByteWriter()
+    #expect(throws: P2PError.self) {
+        try writer.len16(Data(count: Int(UInt16.max) + 1))
+    }
 }
 
 @Test func fullConePunchSucceedsAndSymmetricPunchFails() async {
@@ -106,6 +116,137 @@ import Testing
         Issue.record("registration for a different binding was accepted")
         return
     }
+}
+
+@Test func relayForgetsACircuitAndADepartedClient() async throws {
+    let relay = RelayServer(limits: RelayLimits(maxClients: 4, maxCircuitsPerClient: 2, maxCircuits: 4))
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let bob = try SoftwareNodeIdentity(hybridP256: false)
+    let aliceToRelay = MessagePipe(capacity: 65_536)
+    let relayToAlice = MessagePipe(capacity: 65_536)
+    let bobToRelay = MessagePipe(capacity: 65_536)
+    let relayToBob = MessagePipe(capacity: 65_536)
+    let aliceBinding = Data(repeating: 3, count: 32)
+    let bobBinding = Data(repeating: 4, count: 32)
+    await relay.attach(DuplexPipe(send: relayToAlice, receive: aliceToRelay), binding: aliceBinding)
+    await relay.attach(DuplexPipe(send: relayToBob, receive: bobToRelay), binding: bobBinding)
+    let clientA = RelayClient(
+        channel: DuplexPipe(send: aliceToRelay, receive: relayToAlice),
+        registration: try RelayRegistration.sign(identity: alice, binding: aliceBinding)
+    )
+    let clientB = RelayClient(
+        channel: DuplexPipe(send: bobToRelay, receive: relayToBob),
+        registration: try RelayRegistration.sign(identity: bob, binding: bobBinding)
+    )
+    try await clientA.register()
+    try await clientB.register()
+    async let dialed = clientA.dial(bob.publicIdentity.peerID)
+    let incoming = try await clientB.nextIncoming()
+    _ = try await clientB.accept(incoming)
+    let circuit = try await dialed
+    #expect(await relay.circuitCount == 1)
+    await circuit.close()
+    for _ in 0..<50 {
+        if await relay.circuitCount == 0 { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await relay.circuitCount == 0)
+    await aliceToRelay.close()
+    await relayToAlice.close()
+    for _ in 0..<50 {
+        if await relay.clientCount == 1 { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await relay.clientCount == 1)
+    let redial = await Task { try await clientB.dial(alice.publicIdentity.peerID) }.result
+    guard case .failure = redial else {
+        Issue.record("dial reached a client the relay had dropped")
+        return
+    }
+}
+
+@Test func aNewRelayRegistrationSurvivesTheOldChannelClosing() async throws {
+    let relay = RelayServer()
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let bob = try SoftwareNodeIdentity(hybridP256: false)
+    let firstToRelay = MessagePipe(capacity: 65_536)
+    let relayToFirst = MessagePipe(capacity: 65_536)
+    let secondToRelay = MessagePipe(capacity: 65_536)
+    let relayToSecond = MessagePipe(capacity: 65_536)
+    let bobToRelay = MessagePipe(capacity: 65_536)
+    let relayToBob = MessagePipe(capacity: 65_536)
+    let firstBinding = Data(repeating: 7, count: 32)
+    let secondBinding = Data(repeating: 8, count: 32)
+    let bobBinding = Data(repeating: 9, count: 32)
+    await relay.attach(DuplexPipe(send: relayToFirst, receive: firstToRelay), binding: firstBinding)
+    await relay.attach(DuplexPipe(send: relayToSecond, receive: secondToRelay), binding: secondBinding)
+    await relay.attach(DuplexPipe(send: relayToBob, receive: bobToRelay), binding: bobBinding)
+    let first = RelayClient(
+        channel: DuplexPipe(send: firstToRelay, receive: relayToFirst),
+        registration: try RelayRegistration.sign(identity: alice, binding: firstBinding)
+    )
+    let second = RelayClient(
+        channel: DuplexPipe(send: secondToRelay, receive: relayToSecond),
+        registration: try RelayRegistration.sign(identity: alice, binding: secondBinding)
+    )
+    let bobClient = RelayClient(
+        channel: DuplexPipe(send: bobToRelay, receive: relayToBob),
+        registration: try RelayRegistration.sign(identity: bob, binding: bobBinding)
+    )
+    try await first.register()
+    try await second.register()
+    try await bobClient.register()
+    await first.close()
+    for _ in 0..<40 {
+        if await relay.clientCount == 2 { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await relay.clientCount == 2)
+    async let dialed = bobClient.dial(alice.publicIdentity.peerID)
+    let incoming = try await second.nextIncoming()
+    _ = try await second.accept(incoming)
+    _ = try await dialed
+}
+
+@Test func expiredCircuitClosesBothEndsAndTheNextDialStillWorks() async throws {
+    let relay = RelayServer(limits: RelayLimits(circuitLifetime: .milliseconds(40)))
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let bob = try SoftwareNodeIdentity(hybridP256: false)
+    let aliceToRelay = MessagePipe(capacity: 65_536)
+    let relayToAlice = MessagePipe(capacity: 65_536)
+    let bobToRelay = MessagePipe(capacity: 65_536)
+    let relayToBob = MessagePipe(capacity: 65_536)
+    let aliceBinding = Data(repeating: 11, count: 32)
+    let bobBinding = Data(repeating: 12, count: 32)
+    await relay.attach(DuplexPipe(send: relayToAlice, receive: aliceToRelay), binding: aliceBinding)
+    await relay.attach(DuplexPipe(send: relayToBob, receive: bobToRelay), binding: bobBinding)
+    let clientA = RelayClient(
+        channel: DuplexPipe(send: aliceToRelay, receive: relayToAlice),
+        registration: try RelayRegistration.sign(identity: alice, binding: aliceBinding)
+    )
+    let clientB = RelayClient(
+        channel: DuplexPipe(send: bobToRelay, receive: relayToBob),
+        registration: try RelayRegistration.sign(identity: bob, binding: bobBinding)
+    )
+    try await clientA.register()
+    try await clientB.register()
+    async let dialed = clientA.dial(bob.publicIdentity.peerID)
+    let incoming = try await clientB.nextIncoming()
+    let circuitB = try await clientB.accept(incoming)
+    let circuitA = try await dialed
+    try await Task.sleep(for: .milliseconds(80))
+    try? await circuitA.send(Data([1, 2, 3, 4]))
+    let left = await Task { try await circuitA.receive() }.result
+    let right = await Task { try await circuitB.receive() }.result
+    guard case .failure = left, case .failure = right else {
+        Issue.record("expired circuit stayed open")
+        return
+    }
+    #expect(await relay.circuitCount == 0)
+    async let redialed = clientA.dial(bob.publicIdentity.peerID)
+    let next = try await clientB.nextIncoming()
+    _ = try await clientB.accept(next)
+    _ = try await redialed
 }
 
 @Test func relayKeepsPayloadsOpaqueAndDirectPathUpgrades() async throws {

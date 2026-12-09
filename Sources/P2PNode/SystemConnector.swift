@@ -6,9 +6,6 @@ import P2PCrypto
 import P2PDiscovery
 import P2PTransport
 import P2PTraversal
-#if os(macOS)
-import SystemConfiguration
-#endif
 
 /// QUIC connector used by apps. A direct path and the relay are raced.
 /// The relay circuit stays end to end encrypted.
@@ -17,11 +14,13 @@ public actor SystemConnector: NodeConnector {
     private let identity: any NodeIdentity
     private let local: PeerID
     private let serviceType: BonjourServiceType
-    private var relayAddress: SocketAddress?
+    private var relayAddresses: [SocketAddress]
+    private var relayIndex = 0
     private var reflect: SocketAddress?
     private var port: UInt16
     private var extras: [PeerID: [Candidate]] = [:]
     private var relayClient: RelayClient?
+    private var relayLink: QUICLink?
     private var relayReader: Task<Void, Never>?
     private var relayGeneration = 0
     private let relayContinuation: AsyncStream<any MultiplexedLink>.Continuation
@@ -36,11 +35,22 @@ public actor SystemConnector: NodeConnector {
     private var reflectorObservations: [SocketAddress] = []
     private var relayObserved: SocketAddress?
     private var renewal: Task<Void, Never>?
+    private var acceptingRelay = false
+    private var shutDown = false
+    private var reservation: Task<Void, Never>?
+    private var reservationNeeded = false
+    private var quiesced = false
+    private var router: String?
+    private var pathMonitor: NWPathMonitor?
+    private var pathKey = ""
+    private var sawUnsatisfied = false
+    private var wifi: WiFiAwareSession = .inactive
 
     public init(
         identity: any NodeIdentity,
         limits: ResourceLimits = .default,
         relay: SocketAddress? = nil,
+        relays: [SocketAddress] = [],
         reflect: SocketAddress? = nil,
         port: UInt16 = 0,
         serviceType: BonjourServiceType = .trellis,
@@ -50,7 +60,10 @@ public actor SystemConnector: NodeConnector {
         self.local = identity.publicIdentity.peerID
         self.serviceType = serviceType
         self.limits = limits
-        self.relayAddress = relay
+        var addresses: [SocketAddress] = []
+        if let relay { addresses.append(relay) }
+        for extra in relays where !addresses.contains(extra) { addresses.append(extra) }
+        self.relayAddresses = addresses
         self.reflect = reflect
         self.port = port
         self.discovery = BonjourDiscovery(serviceType: serviceType)
@@ -60,27 +73,75 @@ public actor SystemConnector: NodeConnector {
         let opened = AsyncStream.makeStream(of: (any MultiplexedLink).self, bufferingPolicy: .bufferingNewest(16))
         initiatedStream = opened.stream
         initiatedContinuation = opened.continuation
-        let peer = self.local
-        Task {
-            await self.discovery.ignore(peer)
-            await self.discovery.start()
-        }
-        WiFiAwareBridge.start(
+        wifi = WiFiAwareBridge.start(
             serviceName: wifiAwareService,
             limits: limits,
             responders: incoming.continuation,
             initiators: opened.continuation
         )
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        let peer = self.local
+        monitor.pathUpdateHandler = { path in
+            Task { await self.handlePath(path) }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.swift-trellis.path"))
+        Task {
+            await self.discovery.ignore(peer)
+            await self.discovery.start()
+        }
     }
 
-    public func setRelay(_ address: SocketAddress?) {
-        relayAddress = address
-        if relayClient != nil {
-            relayGeneration += 1
-            relayReader?.cancel()
-            relayClient = nil
-            relayReader = nil
+    public func setRelay(_ address: SocketAddress?) async {
+        if let address {
+            if relayAddresses.isEmpty {
+                relayAddresses = [address]
+            } else {
+                relayAddresses[0] = address
+            }
+        } else if !relayAddresses.isEmpty {
+            relayAddresses.removeFirst()
         }
+        await dropRelay()
+        if acceptingRelay { startRelayReservation() }
+    }
+
+    public func handle(_ signal: LifecycleSignal) async {
+        switch signal {
+        case .willBackground, .willSleep:
+            quiesced = true
+            await relayClient?.setQuiesced(true)
+        case .didForeground, .didWake:
+            quiesced = false
+            await relayClient?.setQuiesced(false)
+            probedPort = nil
+            guard acceptingRelay else { return }
+            if relayClient == nil {
+                startRelayReservation()
+            } else {
+                _ = try? await relayClient?.refreshRegistration()
+            }
+        }
+    }
+
+    public func shutdown() async {
+        shutDown = true
+        acceptingRelay = false
+        quiesced = true
+        relayGeneration += 1
+        reservation?.cancel()
+        if let reservation {
+            await reservation.value
+        }
+        self.reservation = nil
+        await dropRelay()
+        renewal?.cancel()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        wifi.stop()
+        await discovery.stop()
+        relayContinuation.finish()
+        initiatedContinuation.finish()
     }
 
     public func addCandidate(_ candidate: Candidate, for peer: PeerID) {
@@ -130,8 +191,8 @@ public actor SystemConnector: NodeConnector {
             list.append(Candidate(path: path, serviceName: peer.hex))
         }
         list.append(contentsOf: extras[peer] ?? [])
-        if let relayAddress {
-            list.append(Candidate(path: .relay, address: relayAddress))
+        if let relay = activeRelay() {
+            list.append(Candidate(path: .relay, address: relay))
         }
         return list
     }
@@ -159,6 +220,8 @@ public actor SystemConnector: NodeConnector {
         )
         listenerPort = await listener.port
         probedPort = nil
+        acceptingRelay = !relayAddresses.isEmpty
+        if acceptingRelay { startRelayReservation() }
         return listener
     }
 
@@ -180,19 +243,25 @@ public actor SystemConnector: NodeConnector {
 
     public func discoveries() async -> AsyncStream<DiscoveredPeer> { await discovery.updates }
 
-    public func sendPunchProbes(to addresses: [SocketAddress]) async {
+    public func sendPunchProbes(to addresses: [SocketAddress], token: Data, local: PeerID) async {
         let targets = addresses.filter { $0.reach == .publicInternet }
-        guard listenerPort != 0, !targets.isEmpty else { return }
-        guard let socket = try? await SystemDatagramSocket.bind(port: listenerPort) else { return }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
-        while ContinuousClock.now < deadline, !Task.isCancelled {
-            let payload = SystemRandom.bytes(64)
-            for address in targets {
-                try? await socket.send(payload, to: address)
-            }
-            try? await Task.sleep(for: .milliseconds(40))
+        guard !quiesced, listenerPort != 0, !targets.isEmpty, token.count == 16 else { return }
+        guard let socket = try? await SystemDatagramSocket.bind(port: listenerPort) else {
+            TrellisLog.connector.error("punch skipped")
+            return
         }
+        let candidates = targets.map { Candidate(path: .serverReflexive, address: $0) }
+        let hit = await HolePuncher(token: token, attempts: 6).punch(
+            socket: socket,
+            localPeer: local,
+            candidates: candidates
+        )
         await socket.close()
+        if hit == nil {
+            TrellisLog.connector.info("punch missed \(TrellisLog.prefix(self.local), privacy: .public)")
+        } else {
+            TrellisLog.connector.info("punch matched \(TrellisLog.prefix(self.local), privacy: .public)")
+        }
     }
 
     private func connect(_ address: SocketAddress, path: PathKind) async throws -> QUICLink {
@@ -208,8 +277,26 @@ public actor SystemConnector: NodeConnector {
     }
 
     private func ensureRelay() async throws -> RelayClient {
+        if shutDown { throw P2PError.cancelled }
         if let relayClient { return relayClient }
-        guard let relayAddress else { throw P2PError.relayUnavailable("no relay configured") }
+        guard !relayAddresses.isEmpty else { throw P2PError.relayUnavailable("no relay configured") }
+        var last: Error = P2PError.relayUnavailable("no relay configured")
+        for offset in 0..<relayAddresses.count {
+            let index = (relayIndex + offset) % relayAddresses.count
+            do {
+                let client = try await openRelayClient(relayAddresses[index])
+                relayIndex = index
+                TrellisLog.connector.info("relay registered \(TrellisLog.prefix(self.local), privacy: .public)")
+                return client
+            } catch {
+                last = error
+                TrellisLog.connector.error("relay registration failed")
+            }
+        }
+        throw last
+    }
+
+    private func openRelayClient(_ relayAddress: SocketAddress) async throws -> RelayClient {
         relayGeneration += 1
         let generation = relayGeneration
         let tls = try EphemeralTLSIdentity.make()
@@ -225,9 +312,22 @@ public actor SystemConnector: NodeConnector {
         let stream = try await link.openStream(.bidirectional)
         let registration = try RelayRegistration.sign(identity: identity, binding: binding)
         let client = RelayClient(channel: stream, registration: registration)
-        relayObserved = try await client.register()
+        do {
+            relayObserved = try await client.register()
+        } catch {
+            await client.close()
+            await link.close()
+            throw error
+        }
+        guard !shutDown, generation == relayGeneration else {
+            await client.close()
+            await link.close()
+            throw P2PError.cancelled
+        }
         probedPort = nil
+        await dropInstalledRelay()
         relayClient = client
+        relayLink = link
         relayReader = Task {
             while !Task.isCancelled {
                 do {
@@ -254,11 +354,120 @@ public actor SystemConnector: NodeConnector {
         guard generation == relayGeneration else { return }
         relayClient = nil
         relayReader = nil
+        relayLink = nil
+        TrellisLog.connector.info("relay connection dropped")
+        guard acceptingRelay, !quiesced, !shutDown else { return }
+        if reservation == nil {
+            startRelayReservation()
+        } else {
+            reservationNeeded = true
+        }
+    }
+
+    private func activeRelay() -> SocketAddress? {
+        guard !relayAddresses.isEmpty else { return nil }
+        return relayAddresses[relayIndex % relayAddresses.count]
+    }
+
+    private func dropRelay() async {
+        relayGeneration += 1
+        await dropInstalledRelay()
+    }
+
+    private func dropInstalledRelay() async {
+        relayReader?.cancel()
+        let client = relayClient
+        let link = relayLink
+        relayClient = nil
+        relayLink = nil
+        relayReader = nil
+        await client?.close()
+        await link?.close()
+    }
+
+    private func startRelayReservation() {
+        guard reservation == nil, acceptingRelay, !relayAddresses.isEmpty else { return }
+        reservation = Task {
+            var attempt = 0
+            while !Task.isCancelled && self.acceptingRelay {
+                do {
+                    _ = try await self.ensureRelay()
+                    break
+                } catch {
+                    let shift = min(attempt, 4)
+                    attempt += 1
+                    if attempt >= 8 { break }
+                    try? await Task.sleep(for: .seconds(1 << shift))
+                }
+            }
+            await self.finishReservation()
+        }
+    }
+
+    private func finishReservation() {
+        reservation = nil
+        guard reservationNeeded else { return }
+        reservationNeeded = false
+        startRelayReservation()
+    }
+
+    private func handlePath(_ path: NWPath) async {
+        rememberGateway(path)
+        let names = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+        let key = "\(names)|\(path.status)"
+        let changed = key != pathKey
+        pathKey = key
+        guard changed else { return }
+        lanHosts = LocalAddresses.current()
+        probedPort = nil
+        if path.status != .satisfied {
+            sawUnsatisfied = true
+            return
+        }
+        let reconnect = sawUnsatisfied || relayClient == nil
+        sawUnsatisfied = false
+        guard reconnect, acceptingRelay, !quiesced, !shutDown else { return }
+        await dropRelay()
+        reservation?.cancel()
+        if let reservation {
+            await reservation.value
+        }
+        self.reservation = nil
+        startRelayReservation()
+    }
+
+    private func rememberGateway(_ path: NWPath) {
+        for endpoint in path.gateways {
+            guard let host = Self.host(of: endpoint), HostReach.of(host) != .unusable else { continue }
+            router = host
+            return
+        }
+    }
+
+    private static func host(of endpoint: NWEndpoint) -> String? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        let text: String
+        switch host {
+        case .ipv4(let address):
+            text = "\(address)"
+        case .ipv6(let address):
+            text = "\(address)"
+        case .name(let name, _):
+            text = name
+        @unknown default:
+            text = "\(host)"
+        }
+        let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: "[]%"))
+        guard !trimmed.isEmpty else { return nil }
+        if let zone = trimmed.firstIndex(of: "%") {
+            return String(trimmed[..<zone])
+        }
+        return trimmed
     }
 
     private func reflectTarget() -> SocketAddress? {
         if let reflect { return reflect }
-        if let relayAddress { return SocketAddress(host: relayAddress.host, port: 3478) }
+        if let relay = activeRelay() { return SocketAddress(host: relay.host, port: 3478) }
         return nil
     }
 
@@ -300,7 +509,7 @@ public actor SystemConnector: NodeConnector {
         guard listenerPort != 0 else { return nil }
         let hinted = externalHost.flatMap { HostReach.of($0) == .publicInternet ? $0 : nil }
         guard let hinted else { return await upnp() }
-        guard let router = RouterAddress.gateway() else { return await upnp() }
+        guard let router else { return await upnp() }
         guard let socket = try? await SystemDatagramSocket.bind(port: 0) else { return await upnp() }
         let gateway = SocketAddress(host: router, port: 5351)
         let client = ipv4(LocalAddresses.current().first { HostReach.of($0) == .local } ?? "")
@@ -400,14 +609,3 @@ enum LocalAddresses {
     }
 }
 
-enum RouterAddress {
-    static func gateway() -> String? {
-        #if os(macOS)
-        guard let store = SCDynamicStoreCreate(nil, "swift-trellis" as CFString, nil, nil) else { return nil }
-        guard let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) else { return nil }
-        return (value as? [String: Any])?["Router"] as? String
-        #else
-        return nil
-        #endif
-    }
-}

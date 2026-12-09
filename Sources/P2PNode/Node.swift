@@ -19,18 +19,44 @@ public enum TrellisProtocol {
     public static let candidates = "trellis.candidates"
     public static let keepalive = "trellis.keepalive"
     public static let punch = "trellis.punch"
+    public static let peers = "trellis.peers"
+    public static let request = "trellis.request"
+}
+
+public struct CorrelatedMessage: Sendable, Equatable {
+    public var id: UInt64
+    public var body: Data
+
+    public init(id: UInt64, body: Data) {
+        self.id = id
+        self.body = body
+    }
+
+    public func encode() -> Data {
+        var writer = ByteWriter()
+        writer.u64(id)
+        writer.bytes(body)
+        return writer.data
+    }
+
+    public static func decode(_ data: Data) throws -> CorrelatedMessage {
+        var reader = ByteReader(data)
+        let id = try reader.u64()
+        return CorrelatedMessage(id: id, body: try reader.take(reader.remaining))
+    }
 }
 
 private struct PunchFrame: Codable, Sendable {
     var step: UInt8
     var delayMillis: UInt32
+    var token: Data = Data()
 }
 
 public enum ProtocolFrame {
-    public static func encode(protocolID: String, body: Data) -> Data {
+    public static func encode(protocolID: String, body: Data) throws -> Data {
         var writer = ByteWriter()
-        writer.len16(Data(protocolID.utf8))
-        writer.len32(body)
+        try writer.len16(Data(protocolID.utf8))
+        try writer.len32(body)
         return writer.data
     }
 
@@ -45,20 +71,46 @@ public enum ProtocolFrame {
 
 public actor PeerSession {
     public let peer: PeerID
+    public let localIsInitiator: Bool
     public private(set) var path: PathKind
     private var app: SealedChannel
+    private var inbound: SealedChannel
     private var link: any MultiplexedLink
+    private let keys: SessionKeys
+    private let role: DirectionRole
+    private let limits: ResourceLimits
+    private let datagramKeys: SessionKeys
     private var lastActivity = ContinuousClock.now
     private var generation = 0
     private var bandwidthQuota = Int.max
     private var bytesSent = 0
     private var windowStart = ContinuousClock.now
+    private var sendsOnGeneration: [Int: Int] = [:]
+    private var generationWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
+    private var closedSession = false
+    private var datagramSendCounter: UInt64 = 0
+    private var datagramReceiveCounter: UInt64 = 0
+    private var requestID: UInt64 = 1
 
-    init(peer: PeerID, path: PathKind, app: SealedChannel, link: any MultiplexedLink) {
+    init(
+        peer: PeerID,
+        path: PathKind,
+        app: SealedChannel,
+        link: any MultiplexedLink,
+        keys: SessionKeys,
+        role: DirectionRole,
+        limits: ResourceLimits
+    ) {
         self.peer = peer
+        self.localIsInitiator = role == .initiator
         self.path = path
         self.app = app
+        self.inbound = app
         self.link = link
+        self.keys = keys
+        self.role = role
+        self.limits = limits
+        self.datagramKeys = keys.derived(label: "trellis-datagram-v1")
     }
 
     public func send<Message: Codable & Sendable>(_ message: Message, protocolID: String) async throws {
@@ -67,6 +119,88 @@ public actor PeerSession {
 
     public func send(_ body: Data, protocolID: String) async throws {
         try await transmit(body, protocolID: protocolID, metered: true)
+    }
+
+    public func openStream(protocolID: String, direction: StreamDirection) async throws -> any MessageChannel {
+        let raw = try await link.openStream(direction)
+        let protected = try await protect(raw, openedLocally: true)
+        try await protected.send(try ProtocolFrame.encode(protocolID: protocolID, body: Data()))
+        return protected
+    }
+
+    public func sendDatagram(_ payload: Data) async throws {
+        let quic = await transportDatagrams()
+        let budget = quic ? limits.maxDatagramBytes : limits.maxDatagramBytes - RecordBox.overhead
+        guard payload.count <= budget else {
+            throw P2PError.resourceLimit("datagram exceeds \(limits.maxDatagramBytes) bytes")
+        }
+        if quic {
+            try await link.sendDatagram(payload)
+        } else {
+            let token = generation
+            let box = try RecordBox.seal(payload, key: role.sendKey(datagramKeys), counter: datagramSendCounter)
+            datagramSendCounter += 1
+            sendsOnGeneration[token, default: 0] += 1
+            do {
+                try await link.sendDatagram(box)
+                finishSend(token)
+            } catch {
+                if generation == token { datagramSendCounter -= 1 }
+                finishSend(token)
+                throw error
+            }
+        }
+        lastActivity = .now
+    }
+
+    public func receiveDatagram() async throws -> Data {
+        let token = generation
+        let current = link
+        let quic = await transportDatagrams(current)
+        let raw: Data
+        do {
+            raw = try await current.receiveDatagram()
+        } catch {
+            if generation != token, !closedSession {
+                return try await receiveDatagram()
+            }
+            throw error
+        }
+        lastActivity = .now
+        if quic { return raw }
+        let plain = try RecordBox.open(raw, key: role.receiveKey(datagramKeys), expectedCounter: datagramReceiveCounter)
+        datagramReceiveCounter += 1
+        guard plain.count <= limits.maxDatagramBytes else {
+            throw P2PError.resourceLimit("datagram exceeds \(limits.maxDatagramBytes) bytes")
+        }
+        return plain
+    }
+
+    public func request(_ body: Data, protocolID: String, timeout: Duration) async throws -> Data {
+        let id = requestID
+        requestID += 1
+        let stream = try await openStream(protocolID: protocolID, direction: .bidirectional)
+        let outbound = CorrelatedMessage(id: id, body: body).encode()
+        return try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: Data.self) { group in
+                group.addTask {
+                    try await stream.send(outbound)
+                    let message = try CorrelatedMessage.decode(try await stream.receive())
+                    guard message.id == id else { throw P2PError.malformedMessage("correlation mismatch") }
+                    return message.body
+                }
+                group.addTask {
+                    try await Task.sleep(for: timeout)
+                    throw P2PError.idleTimeout
+                }
+                let value = try await group.next()!
+                group.cancelAll()
+                await stream.close()
+                return value
+            }
+        } onCancel: {
+            Task { await stream.close() }
+        }
     }
 
     func transmit(_ body: Data, protocolID: String, metered: Bool) async throws {
@@ -82,7 +216,7 @@ public actor PeerSession {
     }
 
     private func transmitOnce(_ body: Data, protocolID: String, metered: Bool) async throws {
-        let frame = ProtocolFrame.encode(protocolID: protocolID, body: body)
+        let frame = try ProtocolFrame.encode(protocolID: protocolID, body: body)
         if metered, bandwidthQuota != Int.max {
             let now = ContinuousClock.now
             if now - windowStart >= .seconds(1) {
@@ -94,15 +228,28 @@ public actor PeerSession {
             }
             bytesSent += frame.count
         }
+        let token = generation
+        let channel = app
+        sendsOnGeneration[token, default: 0] += 1
         do {
-            try await app.send(frame)
+            try await channel.send(frame)
+            finishSend(token)
         } catch {
+            finishSend(token)
             if metered, bandwidthQuota != Int.max {
                 bytesSent = max(0, bytesSent - frame.count)
             }
             throw error
         }
         lastActivity = .now
+    }
+
+    private func finishSend(_ token: Int) {
+        sendsOnGeneration[token, default: 1] -= 1
+        if sendsOnGeneration[token] == 0 {
+            let waiters = generationWaiters.removeValue(forKey: token) ?? []
+            for waiter in waiters { waiter.resume() }
+        }
     }
 
     func setBandwidthQuota(_ quota: Int) {
@@ -112,42 +259,102 @@ public actor PeerSession {
     }
 
     public func close() async {
+        guard !closedSession else { return }
+        closedSession = true
         generation += 1
         await app.close()
+        if inbound !== app { await inbound.close() }
         await link.close()
     }
 
     func receiveFrame() async throws -> (protocolID: String, body: Data) {
         let token = generation
+        let channel = inbound
         do {
-            let data = try await app.receive()
+            let data = try await channel.receive()
             lastActivity = .now
             return try ProtocolFrame.decode(data)
         } catch {
             if generation != token {
+                inbound = app
                 return try await receiveFrame()
             }
             throw error
         }
     }
 
+    func pullInboundAppStream() async throws -> (protocolID: String, channel: any MessageChannel) {
+        let token = generation
+        let current = link
+        let quic = await transportDatagrams(current)
+        let inboundStream: InboundStream
+        do {
+            inboundStream = try await current.nextInbound()
+        } catch {
+            if generation != token, !closedSession {
+                return try await pullInboundAppStream()
+            }
+            throw error
+        }
+        let protected = try await protect(inboundStream.channel, openedLocally: false, quic: quic)
+        let header = try await protected.receive()
+        let (protocolID, _) = try ProtocolFrame.decode(header)
+        return (protocolID, protected)
+    }
+
     func idle(for limit: Duration) -> Bool {
         ContinuousClock.now - lastActivity > limit
+    }
+
+    var isClosed: Bool { closedSession }
+
+    func remoteAddress() async -> SocketAddress? {
+        await link.remoteAddress()
     }
 
     func replace(app: SealedChannel, link: any MultiplexedLink, path: PathKind) async {
         let previous = self.app
         let previousLink = self.link
+        let oldGen = generation
         self.app = app
         self.link = link
         self.path = path
         generation += 1
         lastActivity = .now
+        if (sendsOnGeneration[oldGen] ?? 0) > 0 {
+            await withCheckedContinuation { generationWaiters[oldGen, default: []].append($0) }
+        }
+        datagramSendCounter = 0
+        datagramReceiveCounter = 0
         await previous.close()
         await previousLink.close()
     }
 
     func takeApp() -> SealedChannel { app }
+
+    private func transportDatagrams() async -> Bool {
+        await transportDatagrams(link)
+    }
+
+    private func transportDatagrams(_ current: any MultiplexedLink) async -> Bool {
+        if case .quicTLS13 = await current.negotiation().kind { return true }
+        return false
+    }
+
+    private func protect(_ raw: any MessageChannel, openedLocally: Bool, quic: Bool? = nil) async throws -> any MessageChannel {
+        let direct = if let quic { quic } else { await transportDatagrams() }
+        guard !direct else { return raw }
+        let salt: Data
+        if openedLocally {
+            salt = SystemRandom.bytes(16)
+            try await raw.send(salt)
+        } else {
+            salt = try await raw.receive()
+            guard salt.count == 16 else { throw P2PError.malformedMessage("stream salt") }
+        }
+        let derived = keys.derived(label: "trellis-stream-v1\n" + salt.base64EncodedString())
+        return SealedChannel(raw: raw, sendKey: role.sendKey(derived), receiveKey: role.receiveKey(derived))
+    }
 }
 
 public actor P2PNode {
@@ -170,6 +377,7 @@ public actor P2PNode {
     private var directory: [PeerID: [Candidate]] = [:]
     private var suspended = false
     private var listening = false
+    private var listener: (any ListeningLink)?
     private var acceptTask: Task<Void, Never>?
     private var relayTask: Task<Void, Never>?
     private var auxiliaryTasks: [Task<Void, Never>] = []
@@ -184,6 +392,13 @@ public actor P2PNode {
     private var addressSequence: UInt64 = 0
     private var publishedRecord: SignedAddressRecord?
     private var punchWaiters: [PeerID: CheckedContinuation<PunchFrame?, Never>] = [:]
+    private var subscribers: [UUID: AsyncStream<NodeEvent>.Continuation] = [:]
+    private var streamHandlers: [String: @Sendable (PeerID, any MessageChannel) async -> Void] = [:]
+    private var datagramHandler: (@Sendable (PeerID, Data) async -> Void)?
+    private var confirmed: [PeerID: Set<SocketAddress>] = [:]
+    private var establishing: [PeerID: Int] = [:]
+    private var inboundHandshakes = 0
+    private var quietDrops: [PeerID: PeerSession] = [:]
 
     public init(
         identity: any NodeIdentity,
@@ -215,6 +430,16 @@ public actor P2PNode {
     public var peerID: PeerID { identity.publicIdentity.peerID }
     public var isSuspended: Bool { suspended }
 
+    public func subscribe() -> AsyncStream<NodeEvent> {
+        let id = UUID()
+        let pair = AsyncStream.makeStream(of: NodeEvent.self, bufferingPolicy: .bufferingNewest(64))
+        subscribers[id] = pair.continuation
+        pair.continuation.onTermination = { @Sendable _ in
+            Task { await self.removeSubscriber(id) }
+        }
+        return pair.stream
+    }
+
     public func session(for peer: PeerID) -> PeerSession? { sessions[peer] }
 
     public func connectedPeers() -> [PeerID] {
@@ -227,8 +452,9 @@ public actor P2PNode {
         startWatchers()
         if listening { return }
         let listener = try await connector.listen()
+        self.listener = listener
         listening = true
-        eventsContinuation.yield(.listening(await listener.port))
+        emit(.listening(await listener.port))
         acceptTask = Task {
             while !Task.isCancelled {
                 do {
@@ -253,23 +479,32 @@ public actor P2PNode {
             throw P2PError.resourceLimit("connection limit \(limits.maxConnections)")
         }
         outboundPeers.insert(peer)
+        beginEstablish(peer)
         var candidates = mergedCandidates(peer)
         candidates.append(contentsOf: await connector.candidates(for: peer))
         candidates.sort { $0.priority > $1.priority }
         let direct = candidates.filter { $0.path != .relay }
         let allowRelay = candidates.contains { $0.path == .relay }
-        let selected = try await selectLink(peer, direct: direct, allowRelay: allowRelay)
+        let selected: SelectedLink
+        do {
+            selected = try await selectLink(peer, direct: direct, allowRelay: allowRelay)
+        } catch {
+            await endEstablish(peer)
+            throw error
+        }
         do {
             let (session, assessment, remote) = try await establish(selected.link, role: .initiator, expected: peer)
-            let adopted = await adopt(session, assessment: assessment, identity: remote, address: selected.address)
+            let adopted = await adopt(session, assessment: assessment, identity: remote, address: selected.address, role: .initiator)
             if await adopted.path == .relay {
                 await watchUpgrade(adopted)
             }
             reconnectable.remove(peer)
             reconnectAttempts[peer] = nil
+            await endEstablish(peer)
             return adopted
         } catch {
             await selected.link.close()
+            await endEstablish(peer)
             throw error
         }
     }
@@ -351,20 +586,42 @@ public actor P2PNode {
         as type: Message.Type = Message.self,
         _ handler: @escaping @Sendable (PeerID, Message) async -> Void
     ) {
-        let continuation = eventsContinuation
-        handlers[protocolID] = { peer, data in
+        handlers[protocolID] = { [weak self] peer, data in
+            guard let self else { return }
             do {
                 let message = try JSONDecoder().decode(Message.self, from: data)
                 await handler(peer, message)
             } catch {
-                continuation.yield(.messageDropped(peer, protocolID))
+                await self.emit(.messageDropped(peer, protocolID))
             }
+        }
+    }
+
+    public func register(
+        protocolID: String,
+        _ handler: @escaping @Sendable (PeerID, Data) async -> Void
+    ) {
+        handlers[protocolID] = handler
+    }
+
+    public func registerStream(
+        protocolID: String,
+        _ handler: @escaping @Sendable (PeerID, any MessageChannel) async -> Void
+    ) {
+        streamHandlers[protocolID] = handler
+    }
+
+    public func registerDatagram(_ handler: @escaping @Sendable (PeerID, Data) async -> Void) {
+        datagramHandler = handler
+        for session in sessions.values {
+            startDatagramPump(session)
         }
     }
 
     public func handle(_ signal: LifecycleSignal) async {
         suspended = signal == .willBackground || signal == .willSleep
-        eventsContinuation.yield(.lifecycle(signal))
+        emit(.lifecycle(signal))
+        await connector.handle(signal)
         if !suspended {
             for session in sessions.values {
                 await watchUpgrade(session)
@@ -374,11 +631,17 @@ public actor P2PNode {
             }
         } else {
             for task in reconnectTasks.values { task.cancel() }
+            for task in upgradeTasks.values { task.cancel() }
+            for task in punchTasks.values { task.cancel() }
+            upgradeTasks.removeAll()
+            punchTasks.removeAll()
         }
     }
 
     public func shutdown() async {
         listening = false
+        await listener?.stop()
+        listener = nil
         acceptTask?.cancel()
         relayTask?.cancel()
         for task in auxiliaryTasks { task.cancel() }
@@ -394,7 +657,21 @@ public actor P2PNode {
             await session.close()
         }
         sessions.removeAll()
+        await connector.shutdown()
         eventsContinuation.finish()
+        for subscriber in subscribers.values { subscriber.finish() }
+        subscribers.removeAll()
+    }
+
+    private func removeSubscriber(_ id: UUID) {
+        subscribers[id] = nil
+    }
+
+    private func emit(_ event: NodeEvent) {
+        eventsContinuation.yield(event)
+        for subscriber in subscribers.values {
+            subscriber.yield(event)
+        }
     }
 
     private func mergedCandidates(_ peer: PeerID) -> [Candidate] {
@@ -406,7 +683,7 @@ public actor P2PNode {
             let previous = directory[found.peer]
             remember(found.peer, candidates: found.candidates)
             if directory[found.peer] != previous {
-                eventsContinuation.yield(.discovered(found.peer))
+                emit(.discovered(found.peer))
             }
         }
     }
@@ -419,20 +696,27 @@ public actor P2PNode {
 
     private func accept(_ link: any MultiplexedLink, role: DirectionRole = .responder) async {
         let atLimit = sessions.count >= limits.maxConnections
+        inboundHandshakes += 1
         do {
             let (session, assessment, remote) = try await establish(link, role: role, expected: nil)
             let peer = await session.peer
+            beginEstablish(peer)
             if atLimit, sessions[peer] == nil {
                 await session.close()
-                return
-            }
-            _ = await adopt(session, assessment: assessment, identity: remote, address: nil)
-            if await session.path == .relay {
-                await watchUpgrade(session)
+                await endEstablish(peer)
+            } else {
+                _ = await adopt(session, assessment: assessment, identity: remote, address: nil, role: role)
+                await endEstablish(peer)
+                if await session.path == .relay {
+                    await watchUpgrade(session)
+                }
             }
         } catch {
+            TrellisLog.node.error("handshake failed: \(String(describing: error), privacy: .public)")
             await link.close()
         }
+        inboundHandshakes = max(0, inboundHandshakes - 1)
+        await flushQuietDrops()
     }
 
     private func establish(
@@ -468,7 +752,15 @@ public actor P2PNode {
             sendKey: role.sendKey(result.keys),
             receiveKey: role.receiveKey(result.keys)
         )
-        let session = PeerSession(peer: result.peer.peerID, path: await link.path().kind, app: sealed, link: link)
+        let session = PeerSession(
+            peer: result.peer.peerID,
+            path: await link.path().kind,
+            app: sealed,
+            link: link,
+            keys: result.keys,
+            role: role,
+            limits: limits
+        )
         let assessment = await trust.assessment(for: result.peer)
         return (session, assessment, result.peer)
     }
@@ -477,16 +769,24 @@ public actor P2PNode {
         _ session: PeerSession,
         assessment: TrustAssessment,
         identity: PeerPublicIdentity,
-        address: SocketAddress?
+        address: SocketAddress?,
+        role: DirectionRole
     ) async -> PeerSession {
         let peer = await session.peer
         let previous = sessions[peer]
         let replaced = previous != nil && previous !== session
+        if let previous, replaced, !prefers(role, peer: peer) {
+            await session.close()
+            return previous
+        }
+        quietDrops[peer] = nil
         sessions[peer] = session
         identities[peer] = identity
         assessments[peer] = assessment
         if let address {
             addresses[peer] = address
+        } else if let observed = await session.remoteAddress() {
+            addresses[peer] = observed
         }
         if admissionOrder[peer] == nil {
             admissionCounter += 1
@@ -505,11 +805,29 @@ public actor P2PNode {
             punchTasks[peer] = nil
         }
         reconnectable.remove(peer)
-        eventsContinuation.yield(replaced ? .pathChanged(peer, path) : .connected(peer, path))
+        if let previous, replaced {
+            if await previous.path != path {
+                emit(.pathChanged(peer, path))
+            }
+        } else {
+            emit(.connected(peer, path))
+        }
         startReader(session)
+        startStreamPump(session)
+        if datagramHandler != nil { startDatagramPump(session) }
         await watchIdle(session)
-        Task { await self.publishCandidates(to: session) }
+        Task {
+            await self.publishCandidates(to: session)
+            await self.publishPeers(to: session)
+        }
         return session
+    }
+
+    private func prefers(_ role: DirectionRole, peer: PeerID) -> Bool {
+        let local = identity.publicIdentity.peerID
+        let initiator = role == .initiator ? local : peer
+        let responder = role == .initiator ? peer : local
+        return initiator.hex <= responder.hex
     }
 
     private func reassign() {
@@ -548,6 +866,46 @@ public actor P2PNode {
         }
     }
 
+    private func startStreamPump(_ session: PeerSession) {
+        Task {
+            let peer = await session.peer
+            while !Task.isCancelled {
+                do {
+                    let opened = try await session.pullInboundAppStream()
+                    if let handler = self.streamHandlers[opened.protocolID] {
+                        Task { await handler(peer, opened.channel) }
+                    } else {
+                        await opened.channel.close()
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard await self.sessions[peer] === session, await !session.isClosed else { return }
+                    return
+                }
+            }
+        }
+    }
+
+    private func startDatagramPump(_ session: PeerSession) {
+        Task {
+            let peer = await session.peer
+            while !Task.isCancelled {
+                do {
+                    let payload = try await session.receiveDatagram()
+                    if let handler = self.datagramHandler {
+                        await handler(peer, payload)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard await self.sessions[peer] === session, await !session.isClosed else { return }
+                    return
+                }
+            }
+        }
+    }
+
     private func deliver(_ peer: PeerID, _ frame: (protocolID: String, body: Data)) async {
         if frame.protocolID == TrellisProtocol.keepalive { return }
         if frame.protocolID == TrellisProtocol.candidates {
@@ -559,6 +917,11 @@ public actor P2PNode {
             await handlePunch(peer, frame.body)
             return
         }
+        if frame.protocolID == TrellisProtocol.peers {
+            guard let exchange = try? JSONDecoder().decode(PeerExchange.self, from: frame.body) else { return }
+            _ = ingestPeerExchange(exchange, from: peer)
+            return
+        }
         if let handler = handlers[frame.protocolID] {
             await handler(peer, frame.body)
         }
@@ -567,6 +930,21 @@ public actor P2PNode {
     private func publishCandidates(to session: PeerSession) async {
         guard let record = try? await makeAddressRecord(), let body = try? JSONEncoder().encode(record) else { return }
         try? await session.transmit(body, protocolID: TrellisProtocol.candidates, metered: false)
+    }
+
+    private func publishPeers(to session: PeerSession) async {
+        let peer = await session.peer
+        guard roles(of: peer).contains(.peerExchange) else { return }
+        evictExpiredRecords()
+        let now = UInt64(Date().timeIntervalSince1970)
+        var advertisements: [PeerAdvertisement] = []
+        for (id, record) in records where id != peer && record.expiresAt > now {
+            advertisements.append(PeerAdvertisement(record: record))
+            if advertisements.count == 16 { break }
+        }
+        guard !advertisements.isEmpty else { return }
+        guard let body = try? JSONEncoder().encode(PeerExchange(peers: advertisements)) else { return }
+        try? await session.transmit(body, protocolID: TrellisProtocol.peers, metered: false)
     }
 
     private func makeAddressRecord() async throws -> SignedAddressRecord? {
@@ -610,6 +988,7 @@ public actor P2PNode {
 
     @discardableResult
     private func install(_ record: SignedAddressRecord) -> Bool {
+        evictExpiredRecords()
         let peer = record.identity.peerID
         guard record.verify() else { return false }
         if let existing = records[peer], record.sequence < existing.sequence { return false }
@@ -619,6 +998,13 @@ public actor P2PNode {
         if kept.isEmpty { kept = record.candidates }
         directory[peer] = kept
         return true
+    }
+
+    private func evictExpiredRecords() {
+        let now = UInt64(Date().timeIntervalSince1970)
+        for peer in records.keys where records[peer]?.expiresAt ?? 0 <= now {
+            records[peer] = nil
+        }
     }
 
     private func watchIdle(_ session: PeerSession) async {
@@ -657,7 +1043,13 @@ public actor P2PNode {
         let candidates = (directory[peer] ?? []).sorted { $0.priority > $1.priority }
         let locals = candidates.filter { $0.address?.reach == .local }
         if await promote(peer, session: session, candidates: locals) { return }
-        let publics = candidates.filter { $0.address?.reach == .publicInternet }
+        let known = confirmed[peer] ?? []
+        let publics = candidates.filter { $0.address?.reach == .publicInternet }.sorted { lhs, rhs in
+            let left = lhs.address.map { known.contains($0) } ?? false
+            let right = rhs.address.map { known.contains($0) } ?? false
+            if left != right { return left }
+            return lhs.priority > rhs.priority
+        }
         if await promote(peer, session: session, candidates: publics) { return }
         guard outboundPeers.contains(peer), !publics.isEmpty else { return }
         await startPunch(peer)
@@ -673,10 +1065,18 @@ public actor P2PNode {
                 continue
             }
             await session.replace(app: upgraded.takeApp(), link: link, path: await link.path().kind)
-            eventsContinuation.yield(.pathChanged(peer, await session.path))
+            if let address = candidate.address {
+                confirmed[peer, default: []].insert(address)
+            }
+            let upgradedPath = await session.path
+            TrellisLog.node.info("path upgrade \(TrellisLog.prefix(peer), privacy: .public) \(upgradedPath.rawValue, privacy: .public)")
+            emit(.pathChanged(peer, upgradedPath))
             punchTasks[peer]?.cancel()
             punchTasks[peer] = nil
             return true
+        }
+        if !candidates.isEmpty {
+            TrellisLog.node.info("path upgrade failed \(TrellisLog.prefix(peer), privacy: .public)")
         }
         return false
     }
@@ -690,13 +1090,15 @@ public actor P2PNode {
         defer { punchTasks[peer] = nil }
         guard sessions[peer] != nil else { return }
         let started = ContinuousClock.now
-        guard let reply = await exchangePunch(peer, frame: PunchFrame(step: 1, delayMillis: 0)), reply.step == 1 else { return }
+        let token = SystemRandom.bytes(16)
+        guard let reply = await exchangePunch(peer, frame: PunchFrame(step: 1, delayMillis: 0, token: token)), reply.step == 1 else { return }
         let elapsed = ContinuousClock.now - started
         let millis = UInt32(min(2_000, max(0, elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000)))
-        try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 2, delayMillis: millis)), protocolID: TrellisProtocol.punch, metered: false)
+        try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 2, delayMillis: millis, token: token)), protocolID: TrellisProtocol.punch, metered: false)
         if millis > 0 { try? await Task.sleep(for: .milliseconds(millis)) }
         guard let session = sessions[peer], await session.path == .relay else { return }
         let publics = (directory[peer] ?? []).filter { $0.address?.reach == .publicInternet }
+        await connector.sendPunchProbes(to: publics.compactMap(\.address), token: token, local: identity.publicIdentity.peerID)
         _ = await promote(peer, session: session, candidates: publics)
     }
 
@@ -734,15 +1136,16 @@ public actor P2PNode {
             return
         }
         if frame.step == 1 {
-            try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 1, delayMillis: 0)), protocolID: TrellisProtocol.punch, metered: false)
+            let token = frame.token.isEmpty ? SystemRandom.bytes(16) : frame.token
+            try? await sessions[peer]?.transmit(punchData(PunchFrame(step: 1, delayMillis: 0, token: token)), protocolID: TrellisProtocol.punch, metered: false)
             return
         }
-        guard frame.step == 2 else { return }
+        guard frame.step == 2, frame.token.count == 16 else { return }
         if frame.delayMillis > 0 {
             try? await Task.sleep(for: .milliseconds(frame.delayMillis))
         }
         let addresses = (directory[peer] ?? []).compactMap(\.address).filter { $0.reach == .publicInternet }
-        await connector.sendPunchProbes(to: addresses)
+        await connector.sendPunchProbes(to: addresses, token: frame.token, local: identity.publicIdentity.peerID)
     }
 
     private func punchData(_ frame: PunchFrame) -> Data {
@@ -830,8 +1233,31 @@ public actor P2PNode {
         return record.expiresAt > UInt64(Date().timeIntervalSince1970)
     }
 
+    private func beginEstablish(_ peer: PeerID) {
+        establishing[peer, default: 0] += 1
+    }
+
+    private func endEstablish(_ peer: PeerID) async {
+        establishing[peer] = max(0, (establishing[peer] ?? 1) - 1)
+        guard establishing[peer] == 0, inboundHandshakes == 0, let session = quietDrops.removeValue(forKey: peer) else { return }
+        await dropIfCurrent(peer, session: session, reason: "connection closed")
+    }
+
+    private func flushQuietDrops() async {
+        guard inboundHandshakes == 0 else { return }
+        let pending = quietDrops
+        for (peer, session) in pending where establishing[peer, default: 0] == 0 {
+            quietDrops[peer] = nil
+            await dropIfCurrent(peer, session: session, reason: "connection closed")
+        }
+    }
+
     private func dropIfCurrent(_ peer: PeerID, session: PeerSession, reason: String) async {
         guard sessions[peer] === session else { return }
+        if establishing[peer, default: 0] > 0 {
+            quietDrops[peer] = session
+            return
+        }
         await drop(peer, reason: reason)
     }
 
@@ -847,7 +1273,7 @@ public actor P2PNode {
         punchTasks[peer] = nil
         reassign()
         await applyQuotas()
-        eventsContinuation.yield(.disconnected(peer, reason))
+        emit(.disconnected(peer, reason))
         if outboundPeers.contains(peer) || records[peer] != nil {
             reconnectable.insert(peer)
             scheduleReconnect(peer)

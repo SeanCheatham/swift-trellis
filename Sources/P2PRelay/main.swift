@@ -33,7 +33,7 @@ struct RelayMain {
             return 0
         }
         do {
-            let relay = RelayServer()
+            let relay = RelayServer(limits: .default)
             let tls = try EphemeralTLSIdentity.make()
             let listener = try await QUICListener.listen(port: quicPort, identity: tls, limits: .default)
             let bound = await listener.port

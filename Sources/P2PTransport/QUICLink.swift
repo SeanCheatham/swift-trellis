@@ -112,6 +112,19 @@ private enum ASN1 {
     }
 }
 
+enum NegotiatedGroup {
+    private static let symbolName = "sec_protocol_metadata_get_tls_negotiated_group"
+
+    static func name(_ metadata: sec_protocol_metadata_t) -> String {
+        guard let symbol = dlsym(dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY), symbolName) else {
+            return ""
+        }
+        let function = unsafeBitCast(symbol, to: (@convention(c) (sec_protocol_metadata_t) -> UnsafePointer<CChar>?).self)
+        guard let pointer = function(metadata) else { return "" }
+        return String(cString: pointer)
+    }
+}
+
 enum QUICSecurity {
     static func stack(identity: sec_identity_t, limits: ResourceLimits) -> QUIC {
         QUIC(alpn: [ProtocolVersion.quicALPN])
@@ -144,7 +157,7 @@ enum QUICSecurity {
         let metadata = connection.securityProtocolMetadata
         let version = sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata).rawValue
         let suite = sec_protocol_metadata_get_negotiated_tls_ciphersuite(metadata).rawValue
-        let group = negotiatedGroup(metadata) ?? ""
+        let group = NegotiatedGroup.name(metadata)
         let negotiation = TransportNegotiation.quic(group: group, protocolVersion: version, cipherSuite: suite)
         try HybridTransportPolicy.validate(negotiation)
         return negotiation
@@ -159,15 +172,6 @@ enum QUICSecurity {
             throw P2PError.downgradeRejected("TLS exporter is unavailable; refusing an unbound connection")
         }
         return copyDispatch(secret)
-    }
-
-    private static func negotiatedGroup(_ metadata: sec_protocol_metadata_t) -> String? {
-        guard let symbol = dlsym(dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY), "sec_protocol_metadata_get_tls_negotiated_group") else {
-            return nil
-        }
-        let function = unsafeBitCast(symbol, to: (@convention(c) (sec_protocol_metadata_t) -> UnsafePointer<CChar>?).self)
-        guard let pointer = function(metadata) else { return nil }
-        return String(cString: pointer)
     }
 
     private static func copyDispatch(_ data: dispatch_data_t) -> Data {
@@ -345,13 +349,16 @@ public actor QUICLink: MultiplexedLink {
         guard !closed else { return }
         closed = true
         reader?.cancel()
+        reader = nil
         datagramReader?.cancel()
+        datagramReader = nil
         let waiters = inboundWaiters
         inboundWaiters.removeAll()
         for waiter in waiters { waiter.resume(throwing: P2PError.connectionClosed) }
         let dgram = datagramWaiters
         datagramWaiters.removeAll()
         for waiter in dgram { waiter.resume(throwing: P2PError.connectionClosed) }
+        connection.applicationError = NWProtocolQUIC.ApplicationError(code: 0, reason: "closed")
     }
 
     private func deliver(_ inbound: InboundStream) {
@@ -423,12 +430,24 @@ public actor QUICListener: ListeningLink {
     public func accept() async throws -> any MultiplexedLink {
         if !pending.isEmpty { return pending.removeFirst() }
         if stopped { throw P2PError.connectionClosed }
-        return try await withCheckedThrowingContinuation { waiters.append($0) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<any MultiplexedLink, Error>) in
+                if stopped {
+                    continuation.resume(throwing: P2PError.cancelled)
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        } onCancel: {
+            Task { await self.stop() }
+        }
     }
 
     public func stop() {
+        guard !stopped else { return }
         stopped = true
         runner?.cancel()
+        runner = nil
         let pendingWaiters = waiters
         waiters.removeAll()
         for waiter in pendingWaiters { waiter.resume(throwing: P2PError.cancelled) }
@@ -519,7 +538,7 @@ actor QUICMessageChannel: MessageChannel {
 
     private func read(_ count: Int) async throws -> Data {
         while leftover.count < count {
-            let message = try await stream.receive(exactly: min(count - leftover.count, 1024))
+            let message = try await stream.receive(exactly: min(count - leftover.count, 16 * 1024))
             leftover.append(message.content)
         }
         let data = leftover.prefix(count)

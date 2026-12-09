@@ -16,7 +16,9 @@ public protocol NodeConnector: Sendable {
     func initiatedConnections() async -> AsyncStream<any MultiplexedLink>
     func discoveries() async -> AsyncStream<DiscoveredPeer>
     /// Datagrams from the listening port that open a remote NAT mapping.
-    func sendPunchProbes(to addresses: [SocketAddress]) async
+    func sendPunchProbes(to addresses: [SocketAddress], token: Data, local: PeerID) async
+    func handle(_ signal: LifecycleSignal) async
+    func shutdown() async
 }
 
 extension NodeConnector {
@@ -30,7 +32,11 @@ extension NodeConnector {
         AsyncStream { $0.finish() }
     }
 
-    public func sendPunchProbes(to addresses: [SocketAddress]) async {}
+    public func sendPunchProbes(to addresses: [SocketAddress], token: Data, local: PeerID) async {}
+
+    public func handle(_ signal: LifecycleSignal) async {}
+
+    public func shutdown() async {}
 }
 
 public actor InProcessFabric {

@@ -2,6 +2,18 @@ import Foundation
 import Network
 import P2PCore
 
+public struct WiFiAwareSession: Sendable {
+    private let stopHandler: @Sendable () -> Void
+
+    public init(stopHandler: @escaping @Sendable () -> Void = {}) {
+        self.stopHandler = stopHandler
+    }
+
+    public func stop() { stopHandler() }
+
+    public static let inactive = WiFiAwareSession()
+}
+
 /// Starts a Wi-Fi Aware publish and subscribe pair when the app declared `serviceName`.
 /// Publisher connections are responders. Subscriber connections are initiators.
 /// The service has to be in the app's Wi-Fi Aware configuration; an unknown name stays quiet.
@@ -11,10 +23,10 @@ public enum WiFiAwareBridge {
         limits: ResourceLimits,
         responders: AsyncStream<any MultiplexedLink>.Continuation,
         initiators: AsyncStream<any MultiplexedLink>.Continuation
-    ) {
+    ) -> WiFiAwareSession {
         #if os(iOS)
-        guard let serviceName else { return }
-        WiFiAwareDriver.start(
+        guard let serviceName else { return .inactive }
+        return WiFiAwareDriver.start(
             serviceName: serviceName,
             limits: limits,
             responders: responders,
@@ -22,6 +34,7 @@ public enum WiFiAwareBridge {
         )
         #else
         _ = (serviceName, limits, responders, initiators)
+        return .inactive
         #endif
     }
 }
@@ -35,17 +48,22 @@ private enum WiFiAwareDriver {
         limits: ResourceLimits,
         responders: AsyncStream<any MultiplexedLink>.Continuation,
         initiators: AsyncStream<any MultiplexedLink>.Continuation
-    ) {
+    ) -> WiFiAwareSession {
         guard let publish = WAPublishableService.allServices[serviceName],
-              let subscribe = WASubscribableService.allServices[serviceName] else { return }
+              let subscribe = WASubscribableService.allServices[serviceName] else { return .inactive }
         let seen = SeenDevices()
-        Task {
+        let box = TaskBox()
+        let publishTask = Task {
             guard let identity = try? EphemeralTLSIdentity.make() else { return }
             let parameters = QUICSecurity.parameters(identity: identity, limits: limits, port: nil)
             await serve(publish: publish, parameters: parameters, responders: responders)
         }
-        Task {
+        let browseTask = Task {
             await browse(subscribe: subscribe, limits: limits, seen: seen, initiators: initiators)
+        }
+        box.store([publishTask, browseTask])
+        return WiFiAwareSession {
+            box.cancel()
         }
     }
 
@@ -96,6 +114,17 @@ private enum WiFiAwareDriver {
         } catch {
             return
         }
+    }
+}
+
+private final class TaskBox: @unchecked Sendable {
+    private var tasks: [Task<Void, Never>] = []
+
+    func store(_ tasks: [Task<Void, Never>]) { self.tasks = tasks }
+
+    func cancel() {
+        for task in tasks { task.cancel() }
+        tasks.removeAll()
     }
 }
 

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 
 /// Stable failure set shared by every Trellis module.
@@ -324,12 +325,18 @@ public struct ByteWriter {
 
     public mutating func bytes(_ value: Data) { data.append(value) }
 
-    public mutating func len16(_ value: Data) {
+    public mutating func len16(_ value: Data) throws {
+        guard value.count <= Int(UInt16.max) else {
+            throw P2PError.malformedMessage("length \(value.count) does not fit in 16 bits")
+        }
         u16(UInt16(value.count))
         bytes(value)
     }
 
-    public mutating func len32(_ value: Data) {
+    public mutating func len32(_ value: Data) throws {
+        guard value.count <= Int(UInt32.max) else {
+            throw P2PError.resourceLimit("length \(value.count) does not fit in 32 bits")
+        }
         u32(UInt32(value.count))
         bytes(value)
     }
@@ -419,7 +426,10 @@ public struct Frame: Sendable, Equatable {
         self.payload = payload
     }
 
-    public func encode() -> Data {
+    public func encode() throws -> Data {
+        guard payload.count <= Int(UInt32.max) else {
+            throw P2PError.resourceLimit("frame payload exceeds 32-bit length")
+        }
         var writer = ByteWriter()
         writer.bytes(ProtocolVersion.frameMagic)
         writer.u8(ProtocolVersion.current)
@@ -481,5 +491,15 @@ public enum SystemRandom {
             _ = SecRandomCopyBytes(kSecRandomDefault, count, base)
         }
         return data
+    }
+}
+
+public enum TrellisLog {
+    public static let node = Logger(subsystem: "com.swift-trellis", category: "node")
+    public static let connector = Logger(subsystem: "com.swift-trellis", category: "connector")
+    public static let relay = Logger(subsystem: "com.swift-trellis", category: "relay")
+
+    public static func prefix(_ peer: PeerID) -> String {
+        String(peer.hex.prefix(12))
     }
 }

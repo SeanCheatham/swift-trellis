@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import P2PCore
 
@@ -141,7 +142,30 @@ public struct UPnPMapping {
         return nil
     }
 
+    public static let wanIP = "urn:schemas-upnp-org:service:WANIPConnection:1"
+    public static let wanPPP = "urn:schemas-upnp-org:service:WANPPPConnection:1"
+
     public static func controlURL(in descriptionXML: String, base: String) -> String? {
+        if let ip = controlURL(in: descriptionXML, service: "WANIPConnection", base: base) { return ip }
+        if let ppp = controlURL(in: descriptionXML, service: "WANPPPConnection", base: base) { return ppp }
+        return firstControlURL(in: descriptionXML, base: base)
+    }
+
+    public static func serviceURN(in descriptionXML: String) -> String {
+        let ip = descriptionXML.contains("WANIPConnection")
+        let ppp = descriptionXML.contains("WANPPPConnection")
+        if ppp && !ip { return wanPPP }
+        return wanIP
+    }
+
+    private static func controlURL(in descriptionXML: String, service: String, base: String) -> String? {
+        guard let serviceRange = descriptionXML.range(of: service) else { return nil }
+        let start = descriptionXML.index(serviceRange.lowerBound, offsetBy: -240, limitedBy: descriptionXML.startIndex) ?? descriptionXML.startIndex
+        let end = descriptionXML.index(serviceRange.upperBound, offsetBy: 480, limitedBy: descriptionXML.endIndex) ?? descriptionXML.endIndex
+        return firstControlURL(in: String(descriptionXML[start..<end]), base: base)
+    }
+
+    private static func firstControlURL(in descriptionXML: String, base: String) -> String? {
         guard let range = descriptionXML.range(of: "<controlURL>") else { return nil }
         let rest = descriptionXML[range.upperBound...]
         guard let end = rest.range(of: "</controlURL>") else { return nil }
@@ -151,12 +175,18 @@ public struct UPnPMapping {
         return resolved.absoluteString
     }
 
-    public static func addPortMappingBody(externalPort: UInt16, internalClient: String, internalPort: UInt16, lifetime: UInt32) -> Data {
+    public static func addPortMappingBody(
+        externalPort: UInt16,
+        internalClient: String,
+        internalPort: UInt16,
+        lifetime: UInt32,
+        service: String = wanIP
+    ) -> Data {
         Data("""
         <?xml version="1.0"?>
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
         <s:Body>
-        <u:AddPortMapping xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1">
+        <u:AddPortMapping xmlns:u="\(service)">
         <NewRemoteHost></NewRemoteHost>
         <NewExternalPort>\(externalPort)</NewExternalPort>
         <NewProtocol>UDP</NewProtocol>
@@ -171,12 +201,12 @@ public struct UPnPMapping {
         """.utf8)
     }
 
-    public static func externalIPBody() -> Data {
+    public static func externalIPBody(service: String = wanIP) -> Data {
         Data("""
         <?xml version="1.0"?>
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
         <s:Body>
-        <u:GetExternalIPAddress xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1">
+        <u:GetExternalIPAddress xmlns:u="\(service)">
         </u:GetExternalIPAddress>
         </s:Body>
         </s:Envelope>
@@ -208,16 +238,24 @@ public enum Reflector {
         var tx = transaction.prefix(12)
         if tx.count < 12 { tx.append(Data(count: 12 - tx.count)) }
         writer.bytes(Data(tx))
-        guard let ipv4 = ipv4(observed.host) else { return nil }
-        writer.u8(4)
-        writer.u16(observed.port)
-        var ip = ipv4.bigEndian
-        withUnsafeBytes(of: &ip) { writer.bytes(Data($0)) }
-        return writer.data
+        if let ipv4 = ipv4(observed.host) {
+            writer.u8(4)
+            writer.u16(observed.port)
+            var ip = ipv4.bigEndian
+            withUnsafeBytes(of: &ip) { writer.bytes(Data($0)) }
+            return writer.data
+        }
+        if let ipv6 = ipv6(observed.host) {
+            writer.u8(6)
+            writer.u16(observed.port)
+            writer.bytes(ipv6)
+            return writer.data
+        }
+        return nil
     }
 
     public static func parseResponse(_ data: Data, transaction: Data) -> SocketAddress? {
-        guard data.count >= 23, data.prefix(4) == magic else { return nil }
+        guard data.count >= 19, data.prefix(4) == magic else { return nil }
         var expected = Data(transaction.prefix(12))
         if expected.count < 12 { expected.append(Data(count: 12 - expected.count)) }
         guard data.subdata(in: 4..<16) == expected else { return nil }
@@ -225,11 +263,40 @@ public enum Reflector {
     }
 
     public static func observedAddress(in data: Data) -> SocketAddress? {
-        guard data.count >= 23, data.prefix(4) == magic, data[data.startIndex + 16] == 4 else { return nil }
+        guard data.count >= 19, data.prefix(4) == magic else { return nil }
+        let family = data[data.startIndex + 16]
         let port = UInt16(data[data.startIndex + 17]) << 8 | UInt16(data[data.startIndex + 18])
-        let ip = data.subdata(in: (data.startIndex + 19)..<(data.startIndex + 23))
-        let host = ip.map(String.init).joined(separator: ".")
-        return SocketAddress(host: host, port: port)
+        if family == 4 {
+            guard data.count >= 23 else { return nil }
+            let ip = data.subdata(in: (data.startIndex + 19)..<(data.startIndex + 23))
+            let host = ip.map(String.init).joined(separator: ".")
+            return SocketAddress(host: host, port: port)
+        }
+        if family == 6 {
+            guard data.count >= 35 else { return nil }
+            let raw = data.subdata(in: (data.startIndex + 19)..<(data.startIndex + 35))
+            guard let host = formatIPv6(raw) else { return nil }
+            return SocketAddress(host: host, port: port)
+        }
+        return nil
+    }
+
+    public static func ipv6(_ host: String) -> Data? {
+        var address = in6_addr()
+        guard host.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1 else { return nil }
+        return withUnsafeBytes(of: address) { Data($0) }
+    }
+
+    private static func formatIPv6(_ bytes: Data) -> String? {
+        guard bytes.count == 16 else { return nil }
+        var address = in6_addr()
+        _ = withUnsafeMutableBytes(of: &address) { destination in
+            bytes.copyBytes(to: destination)
+        }
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &address, &buffer, socklen_t(buffer.count)) != nil else { return nil }
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func ipv4(_ host: String) -> UInt32? {

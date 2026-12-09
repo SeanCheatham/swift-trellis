@@ -32,6 +32,25 @@ public struct SessionKeys: Sendable {
         )
         return SessionKeys(initiatorToResponder: i2r, responderToInitiator: r2i)
     }
+
+    public func derived(label: String) -> SessionKeys {
+        let salt = Data(label.utf8)
+        let info = Data("trellis derived v1".utf8)
+        return SessionKeys(
+            initiatorToResponder: HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: initiatorToResponder,
+                salt: salt,
+                info: info,
+                outputByteCount: 32
+            ),
+            responderToInitiator: HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: responderToInitiator,
+                salt: salt,
+                info: info,
+                outputByteCount: 32
+            )
+        )
+    }
 }
 
 public enum DirectionRole: Sendable {
@@ -55,6 +74,8 @@ public enum DirectionRole: Sendable {
 
 /// AES-GCM record encoding. Each direction has its own key and counter, so a nonce is never reused.
 public struct RecordBox: Sendable {
+    public static let overhead = 24
+
     public static func seal(_ plaintext: Data, key: SymmetricKey, counter: UInt64) throws -> Data {
         let nonce = try AES.GCM.Nonce(data: nonceBytes(counter))
         var aad = Data()

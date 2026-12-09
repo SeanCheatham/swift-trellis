@@ -38,7 +38,7 @@ public struct SignedAddressRecord: Sendable, Equatable, Codable {
             candidates: listed,
             signature: Data()
         )
-        let signature = try identity.signMLDSA(record.signedBytes(), context: context)
+        let signature = try identity.signMLDSA(try record.signedBytes(), context: context)
         return SignedAddressRecord(
             identity: record.identity,
             sequence: sequence,
@@ -52,7 +52,8 @@ public struct SignedAddressRecord: Sendable, Equatable, Codable {
         guard expiresAt > now else { return false }
         guard identity.bindingMatchesClaimedPeerID() else { return false }
         guard signature.count == PQSizes.mldsaSignature else { return false }
-        return identity.verifyMLDSA(signature: signature, message: signedBytes(), context: Self.context)
+        guard let message = try? signedBytes() else { return false }
+        return identity.verifyMLDSA(signature: signature, message: message, context: Self.context)
     }
 
     public func text() -> String {
@@ -68,34 +69,34 @@ public struct SignedAddressRecord: Sendable, Equatable, Codable {
         return try JSONDecoder().decode(SignedAddressRecord.self, from: data)
     }
 
-    func signedBytes() -> Data {
+    func signedBytes() throws -> Data {
         var writer = ByteWriter()
         writer.u8(identity.suite.rawValue)
         writer.bytes(identity.peerID.bytes)
-        writer.len32(identity.mldsaPublicKey)
+        try writer.len32(identity.mldsaPublicKey)
         if let p256 = identity.p256PublicKey {
             writer.u8(1)
-            writer.len32(p256)
+            try writer.len32(p256)
         } else {
             writer.u8(0)
         }
-        writer.len32(identity.mlkemStaticPublicKey)
+        try writer.len32(identity.mlkemStaticPublicKey)
         writer.u64(sequence)
         writer.u64(expiresAt)
         let listed = Self.canonicalCandidates(candidates)
         writer.u16(UInt16(listed.count))
         for candidate in listed {
-            writer.len16(Data(candidate.path.rawValue.utf8))
+            try writer.len16(Data(candidate.path.rawValue.utf8))
             if let address = candidate.address {
                 writer.u8(1)
-                writer.len16(Data(address.host.utf8))
+                try writer.len16(Data(address.host.utf8))
                 writer.u16(address.port)
             } else {
                 writer.u8(0)
             }
             if let service = candidate.serviceName, !service.isEmpty {
                 writer.u8(1)
-                writer.len16(Data(service.utf8))
+                try writer.len16(Data(service.utf8))
             } else {
                 writer.u8(0)
             }
@@ -136,18 +137,18 @@ public struct RelayRegistration: Sendable, Equatable {
         return identity.verifyMLDSA(signature: signature, message: binding, context: Self.context)
     }
 
-    public func encode(into writer: inout ByteWriter) {
+    public func encode(into writer: inout ByteWriter) throws {
         writer.u8(identity.suite.rawValue)
         writer.bytes(identity.peerID.bytes)
-        writer.len32(identity.mldsaPublicKey)
+        try writer.len32(identity.mldsaPublicKey)
         if let p256 = identity.p256PublicKey {
             writer.u8(1)
-            writer.len32(p256)
+            try writer.len32(p256)
         } else {
             writer.u8(0)
         }
-        writer.len32(identity.mlkemStaticPublicKey)
-        writer.len32(signature)
+        try writer.len32(identity.mlkemStaticPublicKey)
+        try writer.len32(signature)
     }
 
     public static func decode(from reader: inout ByteReader) throws -> RelayRegistration {

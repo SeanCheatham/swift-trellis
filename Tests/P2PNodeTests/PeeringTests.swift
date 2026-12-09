@@ -187,6 +187,46 @@ import Testing
     #expect(await nodeA.routingPeers() == [bobID])
 }
 
+@Test func connectedPeerExchangeReachesTheOtherDirectory() async throws {
+    let fabric = InProcessFabric()
+    let alice = try SoftwareNodeIdentity(hybridP256: false)
+    let bob = try SoftwareNodeIdentity(hybridP256: false)
+    let carol = try SoftwareNodeIdentity(hybridP256: false)
+    let trust = ScriptedTrust()
+    let open = TrustAssessment.unrestricted
+    await trust.seed(alice.publicIdentity, open)
+    await trust.seed(bob.publicIdentity, open)
+    let nodeA = P2PNode(
+        identity: alice,
+        connector: InProcessConnector(fabric: fabric, local: alice.publicIdentity.peerID),
+        trust: trust
+    )
+    let nodeB = P2PNode(
+        identity: bob,
+        connector: InProcessConnector(fabric: fabric, local: bob.publicIdentity.peerID),
+        trust: trust
+    )
+    let record = try SignedAddressRecord.sign(
+        identity: carol,
+        sequence: 1,
+        expiresAt: UInt64(Date().timeIntervalSince1970) + 60,
+        candidates: [Candidate(path: .lan, address: SocketAddress(host: "10.9.9.9", port: 9443))]
+    )
+    #expect(await nodeA.ingestRecord(record))
+    try await nodeB.listen()
+    _ = try await nodeA.dial(bob.publicIdentity.peerID)
+    let carolID = carol.publicIdentity.peerID
+    var remembered: [Candidate] = []
+    for _ in 0..<100 {
+        remembered = await nodeB.rememberedCandidates(for: carolID)
+        if !remembered.isEmpty { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(remembered.contains { $0.address?.host == "10.9.9.9" })
+    await nodeA.shutdown()
+    await nodeB.shutdown()
+}
+
 private struct ChatNote: Codable, Sendable {
     var text: String
 }

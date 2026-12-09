@@ -123,6 +123,7 @@ public actor SystemDatagramSocket: DatagramSocket {
     private func deliver(_ datagram: Datagram) {
         if closed { return }
         if waiters.isEmpty {
+            guard inbox.count < 32 else { return }
             inbox.append(datagram)
         } else {
             waiters.removeFirst().resume(returning: datagram)

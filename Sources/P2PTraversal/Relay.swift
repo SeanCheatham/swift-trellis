@@ -16,17 +16,17 @@ public enum RelayFrame: Sendable, Equatable {
     case pong
     case error(String)
 
-    public func encode() -> Data {
+    public func encode() throws -> Data {
         var writer = ByteWriter()
         switch self {
         case .register(let registration):
             writer.u8(1)
-            registration.encode(into: &writer)
+            try registration.encode(into: &writer)
         case .registered(let observed):
             writer.u8(2)
             if let observed {
                 writer.u8(1)
-                writer.len16(Data(observed.host.utf8))
+                try writer.len16(Data(observed.host.utf8))
                 writer.u16(observed.port)
             } else {
                 writer.u8(0)
@@ -47,7 +47,7 @@ public enum RelayFrame: Sendable, Equatable {
         case .data(let circuit, let payload):
             writer.u8(7)
             writer.bytes(circuit)
-            writer.len32(payload)
+            try writer.len32(payload)
         case .close(let circuit):
             writer.u8(8)
             writer.bytes(circuit)
@@ -57,7 +57,7 @@ public enum RelayFrame: Sendable, Equatable {
             writer.u8(10)
         case .error(let reason):
             writer.u8(11)
-            writer.len16(Data(reason.utf8))
+            try writer.len16(Data(reason.utf8))
         }
         return writer.data
     }
@@ -97,19 +97,58 @@ public enum RelayFrame: Sendable, Equatable {
     }
 }
 
+public struct RelayLimits: Sendable, Equatable {
+    public var maxClients: Int
+    public var maxCircuitsPerClient: Int
+    public var maxCircuits: Int
+    public var maxPayloadBytes: Int
+    public var circuitLifetime: Duration
+    public var idleTimeout: Duration
+
+    public init(
+        maxClients: Int = 256,
+        maxCircuitsPerClient: Int = 32,
+        maxCircuits: Int = 1_024,
+        maxPayloadBytes: Int = 1_048_576,
+        circuitLifetime: Duration = .seconds(3_600),
+        idleTimeout: Duration = .seconds(45)
+    ) {
+        self.maxClients = maxClients
+        self.maxCircuitsPerClient = maxCircuitsPerClient
+        self.maxCircuits = maxCircuits
+        self.maxPayloadBytes = maxPayloadBytes
+        self.circuitLifetime = circuitLifetime
+        self.idleTimeout = idleTimeout
+    }
+
+    public static let `default` = RelayLimits()
+}
+
 /// Forwards opaque circuit bytes. It never decrypts them.
 public actor RelayServer {
+    private struct Circuit {
+        var ends: (PeerID, PeerID)
+        var opened: ContinuousClock.Instant
+    }
+
+    private let limits: RelayLimits
     private var clients: [PeerID: any MessageChannel] = [:]
     private var dialers: [Data: any MessageChannel] = [:]
-    private var peers: [Data: (PeerID, PeerID)] = [:]
+    private var peers: [Data: Circuit] = [:]
     public private(set) var forwardedPayloads: [Data] = []
     public private(set) var recordPayloads = false
+    private let maxRecordedPayloads = 64
 
     public func setRecordsPayloads(_ enabled: Bool) {
         recordPayloads = enabled
     }
 
-    public init() {}
+    public init(limits: RelayLimits = .default) {
+        self.limits = limits
+    }
+
+    public var clientCount: Int { clients.count }
+    public var circuitCount: Int { peers.count }
 
     public func attach(_ channel: any MessageChannel, binding: Data, observed: SocketAddress? = nil) {
         Task { await self.read(channel, binding: binding, observed: observed) }
@@ -117,6 +156,8 @@ public actor RelayServer {
 
     public func stop() {
         clients.removeAll()
+        dialers.removeAll()
+        peers.removeAll()
     }
 
     private func read(_ channel: any MessageChannel, binding: Data, observed: SocketAddress?) async {
@@ -126,7 +167,11 @@ public actor RelayServer {
             do {
                 bytes = try await channel.receive()
             } catch {
-                if let local { clients[local] = nil }
+                if let local {
+                    if await forget(local, channel: channel, notify: true) {
+                        TrellisLog.relay.info("relay drop \(TrellisLog.prefix(local), privacy: .public)")
+                    }
+                }
                 return
             }
             guard let frame = try? RelayFrame.decode(bytes) else { continue }
@@ -137,8 +182,13 @@ public actor RelayServer {
                     continue
                 }
                 let peer = registration.identity.peerID
+                if clients[peer] == nil, clients.count >= limits.maxClients {
+                    try? await channel.send(RelayFrame.error("client limit").encode())
+                    continue
+                }
                 local = peer
                 clients[peer] = channel
+                TrellisLog.relay.info("relay register \(TrellisLog.prefix(peer), privacy: .public)")
                 try? await channel.send(RelayFrame.registered(observed: observed).encode())
             case .dial(let remote):
                 guard let local else { continue }
@@ -146,11 +196,18 @@ public actor RelayServer {
                     try? await channel.send(RelayFrame.error("peer offline").encode())
                     continue
                 }
+                await expireCircuits()
+                let mine = circuits(for: local)
+                if mine >= limits.maxCircuitsPerClient || peers.count >= limits.maxCircuits {
+                    try? await channel.send(RelayFrame.error("circuit limit").encode())
+                    continue
+                }
                 let circuit = SystemRandom.bytes(16)
                 dialers[circuit] = channel
-                peers[circuit] = (local, remote)
+                peers[circuit] = Circuit(ends: (local, remote), opened: .now)
                 try? await target.send(RelayFrame.incoming(from: local, circuit: circuit).encode())
             case .accept(let circuit):
+                guard dialers[circuit] != nil, peers[circuit] != nil else { continue }
                 guard let dialer = dialers[circuit] else { continue }
                 try? await dialer.send(RelayFrame.accept(circuit).encode())
             case .reject(let circuit):
@@ -158,21 +215,87 @@ public actor RelayServer {
                 peers[circuit] = nil
                 try? await dialer.send(RelayFrame.reject(circuit).encode())
             case .data(let circuit, let payload):
-                guard let pair = peers[circuit], let local else { continue }
-                let other = pair.0 == local ? pair.1 : pair.0
-                if recordPayloads { forwardedPayloads.append(payload) }
+                guard payload.count <= limits.maxPayloadBytes else {
+                    await closeCircuit(circuit)
+                    continue
+                }
+                guard let entry = peers[circuit], let local else {
+                    try? await channel.send(RelayFrame.close(circuit).encode())
+                    continue
+                }
+                if ContinuousClock.now - entry.opened > limits.circuitLifetime {
+                    await closeCircuit(circuit)
+                    continue
+                }
+                let other = entry.ends.0 == local ? entry.ends.1 : entry.ends.0
+                if recordPayloads {
+                    if forwardedPayloads.count >= maxRecordedPayloads { forwardedPayloads.removeFirst() }
+                    forwardedPayloads.append(payload)
+                }
                 guard let target = clients[other] else { continue }
                 try? await target.send(RelayFrame.data(circuit: circuit, payload: payload).encode())
             case .close(let circuit):
-                guard let pair = peers[circuit], let local else { continue }
-                let other = pair.0 == local ? pair.1 : pair.0
-                try? await clients[other]?.send(RelayFrame.close(circuit).encode())
+                guard let local else { continue }
+                removeCircuit(circuit, notify: local)
             case .ping:
+                await expireCircuits()
                 try? await channel.send(RelayFrame.pong.encode())
             case .registered, .incoming, .pong, .error:
                 break
             }
         }
+    }
+
+    private func circuits(for peer: PeerID) -> Int {
+        peers.values.filter { $0.ends.0 == peer || $0.ends.1 == peer }.count
+    }
+
+    private func expireCircuits() async {
+        let stale = peers.filter { ContinuousClock.now - $0.value.opened > limits.circuitLifetime }.map(\.key)
+        for circuit in stale {
+            await closeCircuit(circuit)
+        }
+    }
+
+    private func closeCircuit(_ circuit: Data) async {
+        guard let entry = peers.removeValue(forKey: circuit) else {
+            dialers[circuit] = nil
+            return
+        }
+        dialers[circuit] = nil
+        try? await clients[entry.ends.0]?.send(RelayFrame.close(circuit).encode())
+        try? await clients[entry.ends.1]?.send(RelayFrame.close(circuit).encode())
+    }
+
+    private func removeCircuit(_ circuit: Data, notify peer: PeerID) {
+        guard let entry = peers.removeValue(forKey: circuit) else {
+            dialers[circuit] = nil
+            return
+        }
+        dialers[circuit] = nil
+        let other = entry.ends.0 == peer ? entry.ends.1 : entry.ends.0
+        let target = clients[other]
+        Task { try? await target?.send(RelayFrame.close(circuit).encode()) }
+    }
+
+    private func forget(_ peer: PeerID, channel: any MessageChannel, notify: Bool) async -> Bool {
+        guard let stored = clients[peer], Self.sameChannel(stored, channel) else { return false }
+        clients[peer] = nil
+        let owned = peers.compactMap { circuit, entry -> Data? in
+            entry.ends.0 == peer || entry.ends.1 == peer ? circuit : nil
+        }
+        for circuit in owned {
+            guard let entry = peers.removeValue(forKey: circuit) else { continue }
+            dialers[circuit] = nil
+            guard notify else { continue }
+            let other = entry.ends.0 == peer ? entry.ends.1 : entry.ends.0
+            try? await clients[other]?.send(RelayFrame.close(circuit).encode())
+        }
+        return true
+    }
+
+    private static func sameChannel(_ lhs: any MessageChannel, _ rhs: any MessageChannel) -> Bool {
+        (lhs as AnyObject) === (rhs as AnyObject)
     }
 }
 
@@ -190,27 +313,49 @@ public actor RelayClient {
     private let channel: any MessageChannel
     public let local: PeerID
     private let registration: RelayRegistration
+    private let limits: RelayLimits
     private var reader: Task<Void, Never>?
+    private var keepalive: Task<Void, Never>?
     private var registeredWaiters: [CheckedContinuation<SocketAddress?, Error>] = []
     private var registered = false
     private var registeredAddress: SocketAddress?
     private var acceptWaiters: [CheckedContinuation<Data, Error>] = []
-    private var acceptBuffer: [Data] = []
+    private var dialResults: [Result<Data, Error>] = []
     private var incomingWaiters: [CheckedContinuation<IncomingCircuit, Error>] = []
     private var incomingBuffer: [IncomingCircuit] = []
     private var circuits: [Data: CircuitChannel] = [:]
-    private var dialing = false
-    private var dialQueue: [CheckedContinuation<Void, Error>] = []
+    private var lastReceive = ContinuousClock.now
+    private var quiesced = false
+    private var stopped = false
 
-    public init(channel: any MessageChannel, registration: RelayRegistration) {
+    public init(channel: any MessageChannel, registration: RelayRegistration, limits: RelayLimits = .default) {
         self.channel = channel
         self.registration = registration
+        self.limits = limits
         self.local = registration.identity.peerID
     }
 
     public func start() {
         guard reader == nil else { return }
         reader = Task { await self.read() }
+        keepalive = Task { await self.pingLoop() }
+    }
+
+    public func setQuiesced(_ value: Bool) {
+        quiesced = value
+    }
+
+    public func close() async {
+        guard !stopped else { return }
+        stopped = true
+        keepalive?.cancel()
+        reader?.cancel()
+        failWaiters(P2PError.cancelled)
+        for circuit in circuits.values {
+            await circuit.deliverClose()
+        }
+        circuits.removeAll()
+        await channel.close()
     }
 
     @discardableResult
@@ -223,19 +368,23 @@ public actor RelayClient {
         return observed
     }
 
+    public func refreshRegistration() async throws -> SocketAddress? {
+        start()
+        registered = false
+        try await channel.send(RelayFrame.register(registration).encode())
+        let observed = try await withCheckedThrowingContinuation { registeredWaiters.append($0) }
+        registeredAddress = observed
+        return observed
+    }
+
     public func dial(_ peer: PeerID) async throws -> CircuitChannel {
         try await register()
-        while dialing {
-            try await withCheckedThrowingContinuation { dialQueue.append($0) }
-        }
-        dialing = true
-        defer { releaseDial() }
         try await channel.send(RelayFrame.dial(peer).encode())
         let circuit = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-            if !acceptBuffer.isEmpty {
-                continuation.resume(returning: acceptBuffer.removeFirst())
-            } else {
+            if dialResults.isEmpty {
                 acceptWaiters.append(continuation)
+            } else {
+                continuation.resume(with: dialResults.removeFirst())
             }
         }
         let box = CircuitChannel(client: self, circuit: circuit)
@@ -273,6 +422,7 @@ public actor RelayClient {
         while true {
             let bytes: Data
             do { bytes = try await channel.receive() } catch {
+                stopped = true
                 failWaiters(P2PError.relayUnavailable("relay connection closed"))
                 for circuit in circuits.values {
                     await circuit.deliverClose()
@@ -280,6 +430,7 @@ public actor RelayClient {
                 circuits.removeAll()
                 return
             }
+            lastReceive = .now
             guard let frame = try? RelayFrame.decode(bytes) else { continue }
             switch frame {
             case .registered(let observed):
@@ -291,44 +442,71 @@ public actor RelayClient {
             case .incoming(let from, let circuit):
                 let call = IncomingCircuit(from: from, circuit: circuit)
                 if incomingWaiters.isEmpty {
-                    incomingBuffer.append(call)
+                    if incomingBuffer.count >= 32 {
+                        try? await channel.send(RelayFrame.reject(circuit).encode())
+                    } else {
+                        incomingBuffer.append(call)
+                    }
                 } else {
                     incomingWaiters.removeFirst().resume(returning: call)
                 }
             case .accept(let circuit):
                 if acceptWaiters.isEmpty {
-                    acceptBuffer.append(circuit)
+                    dialResults.append(.success(circuit))
                 } else {
                     acceptWaiters.removeFirst().resume(returning: circuit)
                 }
             case .reject:
-                if !acceptWaiters.isEmpty {
-                    acceptWaiters.removeFirst().resume(throwing: P2PError.relayUnavailable("call rejected"))
-                }
+                failOutstandingDial(P2PError.relayUnavailable("call rejected"))
             case .data(let circuit, let payload):
                 await circuits[circuit]?.deliver(payload)
             case .close(let circuit):
                 await circuits[circuit]?.deliverClose()
                 circuits[circuit] = nil
             case .error(let reason):
-                failWaiters(P2PError.relayUnavailable(reason))
+                let error = P2PError.relayUnavailable(reason)
+                if !registered {
+                    failWaiters(error)
+                } else if Self.failsTheOutstandingDial(reason) {
+                    failOutstandingDial(error)
+                }
             case .pong, .ping, .register, .dial:
                 break
             }
         }
     }
 
-    private func releaseDial() {
-        dialing = false
-        guard !dialQueue.isEmpty else { return }
-        dialQueue.removeFirst().resume()
+    private func pingLoop() async {
+        let interval = limits.idleTimeout / 3
+        let pause: Duration = interval > .zero ? interval : .seconds(15)
+        while !Task.isCancelled && !stopped {
+            try? await Task.sleep(for: pause)
+            if Task.isCancelled || stopped { return }
+            if quiesced { continue }
+            if ContinuousClock.now - lastReceive > limits.idleTimeout {
+                TrellisLog.relay.info("relay idle \(TrellisLog.prefix(self.local), privacy: .public)")
+                failWaiters(P2PError.idleTimeout)
+                stopped = true
+                await channel.close()
+                return
+            }
+            try? await channel.send(RelayFrame.ping.encode())
+        }
+    }
+
+    private static func failsTheOutstandingDial(_ reason: String) -> Bool {
+        reason == "peer offline" || reason == "call rejected" || reason == "circuit limit"
+    }
+
+    private func failOutstandingDial(_ error: Error) {
+        if !acceptWaiters.isEmpty {
+            acceptWaiters.removeFirst().resume(throwing: error)
+        } else {
+            dialResults.append(.failure(error))
+        }
     }
 
     private func failWaiters(_ error: Error) {
-        dialing = false
-        let queued = dialQueue
-        dialQueue.removeAll()
-        for waiter in queued { waiter.resume(throwing: error) }
         let accepting = acceptWaiters
         acceptWaiters.removeAll()
         for waiter in accepting { waiter.resume(throwing: error) }
@@ -377,6 +555,10 @@ public actor CircuitChannel: MessageChannel {
     func deliver(_ payload: Data) {
         if closed { return }
         if waiters.isEmpty {
+            if inbox.count >= 32 {
+                Task { await self.close() }
+                return
+            }
             inbox.append(payload)
         } else {
             waiters.removeFirst().resume(returning: payload)
@@ -456,7 +638,8 @@ public enum PortMappingClient {
         guard let control = UPnPMapping.controlURL(in: xml, base: location), let controlURL = URL(string: control) else {
             throw P2PError.traversalFailed("UPnP description had no control URL")
         }
-        let ipBody = try await soap(controlURL, action: "GetExternalIPAddress", body: UPnPMapping.externalIPBody())
+        let service = UPnPMapping.serviceURN(in: xml)
+        let ipBody = try await soap(controlURL, service: service, action: "GetExternalIPAddress", body: UPnPMapping.externalIPBody(service: service))
         guard let externalHost = UPnPMapping.externalIP(in: String(decoding: ipBody, as: UTF8.self)),
               HostReach.of(externalHost) == .publicInternet else {
             throw P2PError.traversalFailed("UPnP external address is not public")
@@ -465,9 +648,10 @@ public enum PortMappingClient {
             externalPort: internalPort,
             internalClient: internalClient,
             internalPort: internalPort,
-            lifetime: lifetime
+            lifetime: lifetime,
+            service: service
         )
-        _ = try await soap(controlURL, action: "AddPortMapping", body: mapped)
+        _ = try await soap(controlURL, service: service, action: "AddPortMapping", body: mapped)
         return PortMapping(
             method: .upnp,
             internalPort: internalPort,
@@ -486,11 +670,11 @@ public enum PortMappingClient {
         return data
     }
 
-    private static func soap(_ url: URL, action: String, body: Data) async throws -> Data {
+    private static func soap(_ url: URL, service: String, action: String, body: Data) async throws -> Data {
         var request = URLRequest(url: url, timeoutInterval: 2)
         request.httpMethod = "POST"
         request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        request.setValue("\"urn:schemas-upnp-org:service:WANIPConnection:1#\(action)\"", forHTTPHeaderField: "SOAPAction")
+        request.setValue("\"\(service)#\(action)\"", forHTTPHeaderField: "SOAPAction")
         request.httpBody = body
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {

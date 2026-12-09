@@ -62,7 +62,7 @@ public struct Handshaker: Sendable {
             challenge: challenge,
             binding: channelBinding
         )
-        var transcript = transcriptPrefix()
+        var transcript = try transcriptPrefix()
         let msg1Bytes = msg1.encode()
         transcript.append(msg1Bytes)
         try await channel.send(msg1Bytes)
@@ -102,7 +102,7 @@ public struct Handshaker: Sendable {
         let msg1Bytes = try await channel.receive()
         let msg1 = try Hello(decoding: msg1Bytes, policy: policy)
         guard msg1.binding == channelBinding else { throw P2PError.channelBindingMismatch }
-        var transcript = transcriptPrefix()
+        var transcript = try transcriptPrefix()
         transcript.append(msg1Bytes)
 
         let ephemeral = try XWingMLKEM768X25519.PrivateKey()
@@ -150,10 +150,10 @@ public struct Handshaker: Sendable {
         return HandshakeResult(peer: msg1.identity, keys: keys, role: .responder)
     }
 
-    private func transcriptPrefix() -> Data {
+    private func transcriptPrefix() throws -> Data {
         var writer = ByteWriter()
         writer.bytes(Data("Trellis/1\n".utf8))
-        writer.len32(channelBinding)
+        try writer.len32(channelBinding)
         return writer.data
     }
 
