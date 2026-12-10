@@ -85,7 +85,7 @@ public actor SystemDatagramSocket: DatagramSocket {
                         await self.collect(connection, fallback: nil)
                     }
                 } catch {
-                    await self.close()
+                    self.close()
                 }
             }
         }

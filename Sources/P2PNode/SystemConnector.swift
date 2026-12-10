@@ -468,7 +468,7 @@ public actor SystemConnector: NodeConnector {
                     try? await Task.sleep(for: .seconds(1 << shift))
                 }
             }
-            await self.finishReservation()
+            self.finishReservation()
         }
     }
 

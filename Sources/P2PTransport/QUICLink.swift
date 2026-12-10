@@ -337,10 +337,10 @@ public actor QUICLink: MultiplexedLink {
                         direction: stream.directionality == .bidirectional ? .bidirectional : .unidirectional,
                         channel: channel
                     )
-                    Task { await self.deliver(inbound) }
+                    Task { self.deliver(inbound) }
                 }
             } catch {
-                await self.close()
+                self.close()
             }
         }
     }
@@ -377,10 +377,10 @@ public actor QUICLink: MultiplexedLink {
             do {
                 while true {
                     let message = try await channel.receive()
-                    await self.deliverDatagram(message.content)
+                    self.deliverDatagram(message.content)
                 }
             } catch {
-                await self.close()
+                self.close()
             }
         }
         return channel
@@ -483,7 +483,7 @@ public actor QUICListener: ListeningLink {
                         await self.acceptConnection(connection)
                     }
                 } catch {
-                    await self.stop()
+                    self.stop()
                 }
             }
         }

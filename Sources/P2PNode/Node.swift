@@ -981,7 +981,7 @@ public actor P2PNode {
         inboundHandshakes += 1
         do {
             let (session, assessment, remote) = try await establish(link, role: role, expected: nil)
-            let peer = await session.peer
+            let peer = session.peer
             beginEstablish(peer)
             if atLimit, sessions[peer] == nil {
                 await session.close()
@@ -1066,7 +1066,7 @@ public actor P2PNode {
         address: SocketAddress?,
         role: DirectionRole
     ) async -> PeerSession {
-        let peer = await session.peer
+        let peer = session.peer
         let previous = sessions[peer]
         let replaced = previous != nil && previous !== session
         if let previous, replaced, !prefers(role, peer: peer) {
@@ -1152,7 +1152,7 @@ public actor P2PNode {
 
     private func startReader(_ session: PeerSession) {
         Task {
-            let peer = await session.peer
+            let peer = session.peer
             while !Task.isCancelled {
                 do {
                     let frame = try await session.receiveFrame()
@@ -1169,7 +1169,7 @@ public actor P2PNode {
 
     private func startStreamPump(_ session: PeerSession) {
         Task {
-            let peer = await session.peer
+            let peer = session.peer
             while !Task.isCancelled {
                 do {
                     let opened = try await session.pullInboundAppStream()
@@ -1182,7 +1182,7 @@ public actor P2PNode {
                 } catch is CancellationError {
                     return
                 } catch {
-                    guard await self.sessions[peer] === session, await !session.isClosed else { return }
+                    guard self.sessions[peer] === session, await !session.isClosed else { return }
                     return
                 }
             }
@@ -1191,7 +1191,7 @@ public actor P2PNode {
 
     private func startDatagramPump(_ session: PeerSession) {
         Task {
-            let peer = await session.peer
+            let peer = session.peer
             let token = self.claimDatagram(peer)
             while !Task.isCancelled {
                 guard self.datagramGeneration[peer] == token else { return }
@@ -1251,7 +1251,7 @@ public actor P2PNode {
     }
 
     private func publishCandidates(to session: PeerSession) async {
-        let peer = await session.peer
+        let peer = session.peer
         guard await allowsDirect(peer) else { return }
         guard publishedCandidatesTo.insert(peer).inserted else { return }
         guard let record = try? await makeAddressRecord(), let body = try? JSONEncoder().encode(record) else {
@@ -1266,7 +1266,7 @@ public actor P2PNode {
     }
 
     private func publishPeers(to session: PeerSession) async {
-        let peer = await session.peer
+        let peer = session.peer
         guard roles(of: peer).contains(.peerExchange) else { return }
         evictExpiredRecords()
         let now = UInt64(Date().timeIntervalSince1970)
@@ -1341,13 +1341,13 @@ public actor P2PNode {
     }
 
     private func watchIdle(_ session: PeerSession) async {
-        let peer = await session.peer
+        let peer = session.peer
         idleTasks[peer]?.cancel()
         let interval = self.limits.idleTimeout / 2
         idleTasks[peer] = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
-                guard let current = await self.sessions[peer], current === session else { return }
+                guard let current = self.sessions[peer], current === session else { return }
                 guard await current.idle(for: interval) else { continue }
                 do {
                     try await current.transmit(Data(), protocolID: TrellisProtocol.keepalive, metered: false)
@@ -1360,7 +1360,7 @@ public actor P2PNode {
     }
 
     private func watchUpgrade(_ session: PeerSession) async {
-        let peer = await session.peer
+        let peer = session.peer
         upgradeTasks[peer]?.cancel()
         upgradeTasks[peer] = Task {
             while !Task.isCancelled {
@@ -1468,7 +1468,7 @@ public actor P2PNode {
                 Task { try? await self.sessions[peer]?.transmit(self.punchData(frame), protocolID: TrellisProtocol.punch, metered: false) }
                 Task {
                     try? await Task.sleep(for: .seconds(2))
-                    await self.failPunch(peer)
+                    self.failPunch(peer)
                 }
             }
         } onCancel: {
@@ -1588,11 +1588,11 @@ public actor P2PNode {
                 try? await Task.sleep(for: .seconds(1 << shift))
                 attempt += 1
                 guard !Task.isCancelled else { return }
-                guard await self.sessions[peer] == nil, await self.reconnectable.contains(peer), await self.maintained.contains(peer) else { break }
-                await self.noteReconnect(peer, attempt: attempt)
+                guard self.sessions[peer] == nil, self.reconnectable.contains(peer), self.maintained.contains(peer) else { break }
+                self.noteReconnect(peer, attempt: attempt)
                 if (try? await self.dial(peer)) != nil { break }
             }
-            await self.finishReconnect(peer)
+            self.finishReconnect(peer)
         }
     }
 
